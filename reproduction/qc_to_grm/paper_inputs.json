@@ -1,0 +1,59 @@
+{
+  "purpose": "Whole-genome inputs for the 731 study participants",
+  "reference": "../../02_data/01_human_chm13/chm13v2.0_chr1_22_renamed.fasta",
+  "tr_annotation": "../../02_data/01_human_chm13/06_TRCompDB/TRCompDB.oriMotifs.T2T-CHM13.vcf.gz",
+  "samples": "../../02_data/01_human_chm13/keep_samples_plink.txt",
+  "branches": [
+    {
+      "name": "STR",
+      "profile": "str_stage",
+      "vcf": "../../02_data/01_human_chm13/05_rSV/InDel_QCed.vcf.gz",
+      "regions": [
+        "STR"
+      ]
+    },
+    {
+      "name": "nonSTR",
+      "profile": "non_str_stage",
+      "vcf": "../../02_data/01_human_chm13/05_rSV/LAV_STR_masked.vcf.gz",
+      "regions": [
+        "VNTR",
+        "nonTR"
+      ]
+    }
+  ],
+  "input_lock": [
+    {
+      "path": "../../02_data/01_human_chm13/chm13v2.0_chr1_22_renamed.fasta",
+      "sha256": "863e6a8c6452756c59e35b0b2a3a2deae82bd77216e8f8a5cbe9123a52ab98ad"
+    },
+    {
+      "path": "../../02_data/01_human_chm13/chm13v2.0_chr1_22_renamed.fasta.fai",
+      "sha256": "d8a94cc1695e8ced0dda0305b0c36ea5c498d56d4dc4b8d26f18af6e3b71c11e"
+    },
+    {
+      "path": "../../02_data/01_human_chm13/06_TRCompDB/TRCompDB.oriMotifs.T2T-CHM13.vcf.gz",
+      "sha256": "dec478f6d9dbc05a150fe620d9dc69ad00bbcb164cb5b11f7b268c98eacc68b8"
+    },
+    {
+      "path": "../../02_data/01_human_chm13/keep_samples_plink.txt",
+      "sha256": "3e766e64777489c1fcc4bf090f7bd73cd09604ae647310b8a99835ec78320069"
+    },
+    {
+      "path": "../../02_data/01_human_chm13/05_rSV/InDel_QCed.vcf.gz",
+      "sha256": "1693fffe846700bcf0e65c3f260b9c1ccb288041e0c723aa4c7178dc61394c1a"
+    },
+    {
+      "path": "../../02_data/01_human_chm13/05_rSV/InDel_QCed.vcf.gz.tbi",
+      "sha256": "87ae8c70821b3abb7d3a000c811dc1200559c1fcb4fd475ba609f747a75a0dd8"
+    },
+    {
+      "path": "../../02_data/01_human_chm13/05_rSV/LAV_STR_masked.vcf.gz",
+      "sha256": "fc0e14c965871e70dd4e62bb8a307ed6825479fe44f299293a925f49832367c5"
+    },
+    {
+      "path": "../../02_data/01_human_chm13/05_rSV/LAV_STR_masked.vcf.gz.csi",
+      "sha256": "61830572928d7be200931cee9542f3e860a90e6ae7536c573151a4d73c027aa6"
+    }
+  ]
+}

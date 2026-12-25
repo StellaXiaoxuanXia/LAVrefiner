@@ -71,10 +71,10 @@ def check_tools(*tools):
 
 
 @click.group()
-@click.version_option("0.3.1", prog_name="LAVrefiner", message="""
+@click.version_option("0.3.0", prog_name="LAVrefiner", message="""
 -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --
 LAVrefiner - A Python tool for generating refined Length-Altering Variants (rLAVs)  
-Version 0.3.1 - Contact: fenglostmet@tju.edu.cn
+Version 0.3.0 - Contact: fenglostmet@tju.edu.cn
 -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --
 """)
 def cli():
