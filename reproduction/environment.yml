@@ -1,0 +1,16 @@
+name: lavrefiner-paper-compat
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - python=3.8.19
+  - mafft=7.526
+  - pip
+  - pip:
+      - numpy==1.24.4
+      - pandas==2.0.3
+      - pysam==0.23.3
+      - biopython==1.83
+      - click==8.1.8
+      - tqdm==4.67.1
+      - Levenshtein==0.25.1

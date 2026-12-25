@@ -1,0 +1,14 @@
+# Local Python builds
+__pycache__/
+*.py[cod]
+*.egg-info/
+/build/
+/dist/
+
+# Study inputs, external binaries and local runs
+/02_data/
+/reproduction/bin_linux_x86_64/
+/qc-full/
+/qc-chr1/
+/qc-work/
+/results-manuscript-*/
