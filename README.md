@@ -1,7 +1,7 @@
 # LAVrefiner
 
 > **Reproducing the published results**\
-> To reproduce the LAVrefiner analyses in [Xia et al., *Genome Research* (2026)](https://doi.org/10.1101/gr.282617.126), please use [`manuscript-v0.3.0`](https://github.com/StellaXiaoxuanXia/LAVrefiner/tree/manuscript-v0.3.0), a frozen reconstruction of the original v0.3.0 workflow.
+> To reproduce the LAVrefiner analyses in [Xia et al., *Genome Research* (2026)](https://doi.org/10.1101/gr.282617.126), please use [`manuscript-v0.3.0`](https://github.com/StellaXiaoxuanXia/LAVrefiner/tree/manuscript-v0.3.0).
 
 **Current version** [v0.4.0](https://github.com/StellaXiaoxuanXia/LAVrefiner/releases/tag/v0.4.0) · [Changelog](CHANGELOG.md) · [Warnings and troubleshooting](docs/warnings.md)
 
