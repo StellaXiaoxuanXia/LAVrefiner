@@ -1,6 +1,7 @@
 # LAVrefiner
 
-This branch provides a reconstruction of **LAVrefiner v0.3.0**, the version used in [Xia et al., *Genome Research* (2026)](https://doi.org/10.1101/gr.282617.126).
+This branch provides **LAVrefiner v0.3.0** for reproducing
+the analyses reported in [Xia et al., *Genome Research* (2026)](https://doi.org/10.1101/gr.282617.126).
 
 Run the following steps in one Bash session from a fresh checkout on Linux x86_64.
 
