@@ -1,0 +1,9 @@
+name: lavrefiner
+channels:
+  - conda-forge
+  - nodefaults
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+      - "https://github.com/StellaXiaoxuanXia/LAVrefiner/releases/download/v0.4.0/lavrefiner-0.4.0-py3-none-manylinux_2_17_x86_64.whl#sha256=c742b872a20965cb2e6f170a66529e9f554491f8ce78d8a1a07ff1752d3092d8"

@@ -3,7 +3,7 @@
 > **Reproducing the published results**\
 > To reproduce the LAVrefiner analyses in [Xia et al., *Genome Research* (2026)](https://doi.org/10.1101/gr.282617.126), please use [`manuscript-v0.3.0`](https://github.com/StellaXiaoxuanXia/LAVrefiner/tree/manuscript-v0.3.0).
 
-**Current version** [v0.4.0](https://github.com/StellaXiaoxuanXia/LAVrefiner/releases/tag/v0.4.0) · [Changelog](CHANGELOG.md) · [Warnings and troubleshooting](docs/warnings.md)
+**Current version** [v0.4.0](https://github.com/StellaXiaoxuanXia/LAVrefiner/releases/tag/v0.4.0) · [Quick Start](#quick-start) · [Example data](test/README.md) · [Changelog](CHANGELOG.md) · [Warnings and troubleshooting](docs/warnings.md)
 
 ## Introduction
 
@@ -34,47 +34,135 @@ The first three modules form the refinement workflow. The `dosage` command runs 
 
 ## Quick Start
 
-### Requirements
+Choose **one** installation method. If you already have Python 3.12 or later, use **pip**. To create a separate Python environment, use **Conda**. Both methods install LAVrefiner v0.4.0 with MAFFT 7.526 included.
 
-* **Python ≥ 3.12** with `pandas`, `numpy`, `biopython`, `pysam`, `click`, `tqdm` and `RapidFuzz`. pip installs the Python dependencies.
-* **MAFFT 7.526** is included in the wheels below. Source installations require an external MAFFT (≥ 7.526).
+### Option 1. Install with pip
 
-### Installation from a bundled wheel
+Run the command for your platform in your Python environment. You can install directly from [GitHub Releases](https://github.com/StellaXiaoxuanXia/LAVrefiner/releases/tag/v0.4.0) without Conda or Git.
 
-For published builds, choose the wheel for your system from [GitHub Releases](https://github.com/StellaXiaoxuanXia/LAVrefiner/releases/tag/v0.4.0). Run the corresponding command from the directory containing the wheel.
+**Linux x86-64** (glibc 2.17 or later)
 
 ```bash
-# Linux x86-64 with glibc 2.17 or later
-python -m pip install ./lavrefiner-0.4.0-py3-none-manylinux_2_17_x86_64.whl
-
-# macOS 12 or later, Apple Silicon or Intel
-python -m pip install ./lavrefiner-0.4.0-py3-none-macosx_12_0_universal2.whl
+python -m pip install "https://github.com/StellaXiaoxuanXia/LAVrefiner/releases/download/v0.4.0/\
+lavrefiner-0.4.0-py3-none-manylinux_2_17_x86_64.whl\
+#sha256=c742b872a20965cb2e6f170a66529e9f554491f8ce78d8a1a07ff1752d3092d8"
 ```
 
-Run `lavrefiner --version` after installation. On a cluster you can invoke
-`/path/to/env/bin/lavrefiner` directly. The bundled MAFFT is private to
-LAVrefiner. To select a different launcher, pass `--mafft /path/to/mafft`
-to `align` or `run-all`. Keep the [MAFFT notices](docs/MAFFT-NOTICES.txt)
-with the wheels when redistributing them.
+**macOS 12 or later** (Apple Silicon or Intel)
 
-### Installation from source
+```bash
+python -m pip install "https://github.com/StellaXiaoxuanXia/LAVrefiner/releases/download/v0.4.0/\
+lavrefiner-0.4.0-py3-none-macosx_12_0_universal2.whl\
+#sha256=54314d07b95c17cff97589ceb64efeb4d919a897c5480bb067de87de6cc37c46"
+```
 
-For development, run `python -m pip install .` at the source root. Source
-installations use an external [MAFFT](https://mafft.cbrc.jp/alignment/software/)
-on `PATH` or the executable supplied with `--mafft`. See
-[building and checking the bundled wheels](docs/mafft.md).
+If you have an earlier build of v0.4.0, add `--force-reinstall` after `pip install`. Otherwise, pip may skip the installation.
+
+### Option 2. Install with Conda
+
+Choose the block for your platform. Each environment file creates a Python 3.12 environment named `lavrefiner` and runs pip to install the matching wheel and its dependencies. If you already have the YAML file, skip the download.
+
+**Linux x86-64**
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/StellaXiaoxuanXia/LAVrefiner/main/environment-linux.yml
+conda env create -f environment-linux.yml
+conda activate lavrefiner
+```
+
+**macOS**
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/StellaXiaoxuanXia/LAVrefiner/main/environment-macos.yml
+conda env create -f environment-macos.yml
+conda activate lavrefiner
+```
+
+If `lavrefiner` already exists, add `-n lavrefiner-example` to the create command and activate `lavrefiner-example` instead.
+
+<details>
+<summary>Option 3. Install from source (for development)</summary>
+
+Use a fresh Python ≥ 3.12 environment with [MAFFT](https://mafft.cbrc.jp/alignment/software/) ≥ 7.526 on `PATH`. Source installations use an external MAFFT.
+
+```bash
+git clone --depth 1 --branch main https://github.com/StellaXiaoxuanXia/LAVrefiner.git
+cd LAVrefiner
+python -m pip install .
+```
+
+See [building and checking the bundled wheels](docs/mafft.md) for details.
+
+</details>
+
+### Check the installation
+
+```bash
+lavrefiner --version
+```
+
+Look for `Version 0.4.0`. On a cluster, you can also call `/path/to/env/bin/lavrefiner` directly. To use a different MAFFT executable, pass `--mafft /path/to/mafft` to `align` or `run-all`. Keep the [MAFFT notices](docs/MAFFT-NOTICES.txt) with the wheels when redistributing them.
+
+### Download the example data
+
+The [synthetic example](test/README.md) includes a reference FASTA, a VCF with eight samples and a small tandem repeat database. If you already have the repository, run the example from its root. Otherwise, choose one of the following commands.
+
+**With Git** — download the repository and enter its root directory.
+
+```bash
+git clone --depth 1 --branch main https://github.com/StellaXiaoxuanXia/LAVrefiner.git
+cd LAVrefiner
+```
+
+**With curl** — download only the six input files into a new `test/` directory.
+
+```bash
+(
+  set -e
+  base=https://raw.githubusercontent.com/StellaXiaoxuanXia/LAVrefiner/main/test
+  mkdir test
+  for f in test.fasta test.fasta.fai test.vcf.gz test.vcf.gz.csi test.TR.vcf.gz test.TR.vcf.gz.tbi; do
+    curl -fsSL "$base/$f" -o "test/$f"
+  done
+)
+```
 
 ### Run the example
 
-The [`test/`](test/) directory contains an example VCF, a reference FASTA and their indexes. Run the following command from the repository root.
+Run the commands below from the directory containing `test/`. Use a fresh output directory for each run.
+
+**1. Standard alignment**
 
 ```bash
-lavrefiner run-all --vcf test/test.vcf.gz --ref test/test.fasta --out test_out --threads 10
+lavrefiner run-all --vcf test/test.vcf.gz --ref test/test.fasta \
+  --out test_standard --write-matrix YES --threads 2
 ```
 
-Look for the refined variants in `test_out/rLAV.vcf` and the non-overlapping variants in `test_out/nLAV.vcf`. Add `--write-matrix YES` to save X and T in addition to D.
+**2. TR-aware alignment** with the supplied repeat annotations
 
-Use a fresh output directory for each input and version. When running the steps separately, keep the same VCF, FASTA and output directory throughout the run.
+```bash
+lavrefiner run-all --vcf test/test.vcf.gz --ref test/test.fasta \
+  --tr-vcf test/test.TR.vcf.gz --out test_TR --write-matrix YES --threads 2
+```
+
+**3. Copy number and motif dosage**
+
+In this example, all variants at the two TR loci are in `test_TR/oLAV.vcf`. The two SNPs were separated in step 2. For other datasets, include any non-overlapping LAVs at the loci of interest. See [Dosage Calculation](#dosage-calculation-optional).
+
+```bash
+lavrefiner dosage --vcf test_TR/oLAV.vcf --tr-vcf test/test.TR.vcf.gz \
+  --out test_dosage --prefix test --threads 2
+```
+
+### Expected results
+
+| Output | What to check |
+| --- | --- |
+| `test_standard/` and `test_TR/` | 13 of 17 LAVs overlap (76.47%). Five groups yield 14 rLAVs. Four nLAVs and two SNPs are saved separately. Each group has D, X and T matrices. |
+| `test_TR/alignment_results/` | Two `_aligned.tr` files describe the short repeat and the longer, two-motif repeat. |
+| `test_dosage/` | `test.copy_number_exact.tsv` has two data rows and `test.motif_dosage_exact.tsv` has three. |
+
+The two modes give the same rLAV count in this example. The TR-aware run adds repeat annotations. See the [worked example](test/README.md) to check the genotypes and dosage values by hand.
 
 ---
 
@@ -151,33 +239,33 @@ The overlap percentage is the number of input records in overlapping LAV groups 
 
 ### Example Workflow
 
-Use [`run-all`](#run-the-example) or run the following three steps separately. Both examples use standard alignment. For TR-aware alignment, add `--tr-vcf TRCompDB.vcf.gz` to `run-all` or `align`, using the path to your local database.
+Use [`run-all`](#run-the-example) or run the following three steps separately. These three commands use standard alignment. For TR-aware alignment, add `--tr-vcf test/test.TR.vcf.gz` to `align` and use a new output directory throughout.
 
 #### Step 1. Process VCF
 
 ```bash
-lavrefiner process-vcf --vcf test/test.vcf.gz --ref test/test.fasta --out step_out --threads 10
+lavrefiner process-vcf --vcf test/test.vcf.gz --ref test/test.fasta --out step_out --threads 2
 ```
 
 #### Step 2. Align
 
 ```bash
-lavrefiner align --vcf test/test.vcf.gz --ref test/test.fasta --out step_out --threads 10
+lavrefiner align --vcf test/test.vcf.gz --ref test/test.fasta --out step_out --threads 2
 ```
 
 #### Step 3. Define rLAVs
 
 ```bash
-lavrefiner make-rlav --vcf test/test.vcf.gz --ref test/test.fasta --out step_out --threads 10 --write-matrix YES
+lavrefiner make-rlav --vcf test/test.vcf.gz --ref test/test.fasta --out step_out --threads 2 --write-matrix YES
 ```
 
 ### Quality Control (optional)
 
-The following example filters `rLAV.vcf` from the Quick Start and writes `test_out/filtered_rLAV.QC.vcf`. Replace `TRCompDB.vcf.gz` with the path to your database.
+The following example selects the six TR records in the TR-aware run and writes `test_QC/filtered_rLAV.QC.vcf`.
 
 ```bash
-lavrefiner QC --vcf test_out/rLAV.vcf --out test_out --prefix filtered_rLAV \
-  --tr-vcf TRCompDB.vcf.gz --tr-div 0.1 --min-rl 2
+lavrefiner QC --vcf test_TR/rLAV.vcf --out test_QC --prefix filtered_rLAV \
+  --tr-vcf test/test.TR.vcf.gz --extract TR --tr-div 0.1 --min-rl 2
 ```
 
 * `--tr-div 0.1` excludes records with an existing `TR_DIV` of 0.1 or higher. The database lookup supplements missing `TR_TYPE` or `RL` annotations and does not calculate `TR_DIV`.
