@@ -44,3 +44,15 @@ Compare phased calls within one sample and chromosome. Equal integer PS values i
 - For `PHASE_CONFLICT`, compare source GT, PS, allele representations and any available supporting evidence. Only the conflicting cell is masked. Other samples and unshared columns retain their own results.
 - For `DOSAGE_CAPPED`, inspect the original calls for duplicate representations, overlapping alleles or genotype inconsistencies before downstream QC. The reported raw dosage is the sum before capping.
 - For `Group_1_1_100_rLAV2` in the example above, find column `rLAV2` in the D matrix for `Group_1_1_100` and row `rLAV2` in its T matrix if requested. Look up the contributing GT and PS in the input VCF or `oLAV.vcf`.
+
+## Input checks
+
+| Code | What to check |
+| --- | --- |
+| `CONTIG_LENGTH` | The declared length differs from the FASTA. Check assembly and export history. With a reference, local bounds and REF must still pass. Output contig headers use verified lengths for observed contigs. |
+| `END_INFERRED` | END precedes POS. Check the logged inferred endpoint against REF or SVLEN. Source VCF rows retain the original INFO. An unresolved span stops processing. |
+| `NO_GT_FIELD` | Inspect FORMAT on the listed rows. A missing GT field yields missing calls. Individual `./.` calls alone do not trigger this warning. Sites-only inputs support structural refinement but cannot be used for dosage. |
+| `LONG_INS` | Check the job time limit before alignment. All groups run unless you [exclude a group](../README.md#checking-groups-before-alignment). |
+| `INPUT_PHASE` | Review the source rows, GT and PS. A same-side signal alone does not change a call. Masking depends on which sources contribute to the same rLAV. |
+
+With `--phase-qc`, LAVrefiner checks overlapping deleted bases, insertions at the same breakpoint, and insertions strictly inside a deletion. An insertion touching only a deletion endpoint is ignored. In `phase_qc.json`, `risk_group_samples` counts each sample once per affected group. Its denominator is `comparable_group_samples`. Pair counts can include the same sample more than once per group. The extra scan reads one group at a time and does not change VCF or matrix values.

@@ -28,6 +28,9 @@ class _Site(NamedTuple):
     pos: int
     ref: str
     alts: tuple
+    format: tuple
+    end_info: str
+    stop: int
 
 
 def _cuts(path, first, size, workers):
@@ -86,7 +89,12 @@ def _parse(path, start, stop):
             budget -= 128 + len(record.chrom) + len(record.ref) + sum(map(len, alts))
             if budget < 0:
                 raise ValueError("Large metadata batch")
-            rows.append((offset, record.chrom, record.pos, record.ref, alts))
+            info = str(record).split("\t", 8)[7] if "END" in record.header.info else ""
+            if "END=" not in info:
+                info = ""
+            budget -= len(info)
+            rows.append((offset, record.chrom, record.pos, record.ref, alts,
+                         tuple(record.format), info, record.stop))
             new_offset = src.tell()
             if new_offset <= offset:
                 raise ValueError("Non-increasing VCF offsets")
@@ -105,8 +113,8 @@ def _read_part(path, start, stop):
     proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True)
     if proc.returncode or proc.stderr:
         raise ValueError("Recheck input serially")
-    return [(offset, _Site(chrom, pos, ref, tuple(alts)))
-            for offset, chrom, pos, ref, alts in json.loads(proc.stdout)]
+    return [(offset, _Site(chrom, pos, ref, tuple(alts), *extra))
+            for offset, chrom, pos, ref, alts, *extra in json.loads(proc.stdout)]
 
 
 def parallel_records(path, vcf, threads):

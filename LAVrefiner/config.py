@@ -1,8 +1,9 @@
-# SVrefiner/config.py
+# LAVrefiner/config.py
 
 import os
 from pathlib import Path
 from typing import Optional
+from .contigs import ContigTable
 from dataclasses import dataclass
 
 @dataclass
@@ -17,6 +18,8 @@ class Config:
     grouped_variants_file: str = None
     alignments_dir: Optional[str] = None
     mafft: Optional[str] = None
+    chrom_style: str = "strip-chr"
+    contigs: Optional[ContigTable] = None
     
     def __post_init__(self):
         """Validate inputs and create output directory"""

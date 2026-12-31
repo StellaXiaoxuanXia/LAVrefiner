@@ -57,7 +57,7 @@ def setup_logging(log_file: Path):
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setLevel(logging.INFO)
     console_handler.setFormatter(formatter)
-    console_handler.addFilter(lambda r: not getattr(r, "detail_only", False))
+    console_handler.addFilter(lambda r: not getattr(r, "detail_only", False) and not getattr(r, "log_only", False))
     logger.addHandler(console_handler)
 
     # Main log file handler

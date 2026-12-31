@@ -275,7 +275,7 @@ def _group_records(records, group, chrom, pos, variants, source_rows):
             raise ValueError(f"{group}: oLAV row {i+1} out of order")
         if variants is not None:
             v = variants[i]
-            if (v.chrom, v.start) != (rec.chrom, rec.pos):
+            if v.start != rec.pos:
                 raise ValueError(f"{group}: mismatched oLAV input row {row}")
             if not any(a.startswith("<") for a in rec.alts or ()):
                 if rec.ref != v.ref or list(rec.alts or ()) != list(v.alt):
@@ -326,10 +326,14 @@ def build_rlav_vcf_streamed_nobuf(vcf_dir: str,
                                  write_matrix=False, groups=None, staging=None) -> Tuple[int, List[str]]:
     """Stream oLAV in D order. The same projection feeds VCF and optional T."""
     folder = Path(output_dir)
-    d_files = sorted([p.name for p in folder.glob("Group_*_D_matrix.csv")],
-                     key=_dfile_sort_key_true_style)
-    if groups is not None and len(groups) != len(d_files):
-        raise ValueError("D matrix count differs from input groups. Use a fresh output directory.")
+    d_files = [p.name for p in folder.glob("Group_*_D_matrix.csv")]
+    if groups is not None:
+        expected = [g.name + "_D_matrix.csv" for g in groups if not g.excluded]
+        if set(expected) != set(d_files):
+            raise ValueError("D matrix names differ from input groups. Use a fresh output directory.")
+        d_files = expected
+    else:
+        d_files.sort(key=_dfile_sort_key_true_style)
     counts = {"PHASE_CONFLICT": 0, "DOSAGE_CAPPED": 0}
     total = ordinal = 0
     source = staging if staging is not None else Path(vcf_dir)
@@ -338,12 +342,23 @@ def build_rlav_vcf_streamed_nobuf(vcf_dir: str,
     with pysam.VariantFile(str(source / "oLAV.vcf")) as vcf, \
             open(meta_csv_file, newline="") as metadata, open(destination, "w") as out:
         samples = list(vcf.header.samples)
-        _write_header(out, vcf, samples, d_files)
+        _write_header(out, vcf, samples, d_files if groups is None else [])
         matrix_header = _matrix_header(samples) if write_matrix and d_files else None
         records, reader = iter(vcf), csv.DictReader(metadata)
-        for gi, dname in enumerate(tqdm(d_files, desc="Genotyping rLAV", unit="group")):
-            group = dname[:-len("_D_matrix.csv")]
-            _, chrom, number, pos = group.split("_")
+        entries = groups if groups is not None else [None] * len(d_files)
+        for gi, entry in enumerate(tqdm(entries, desc="Genotyping rLAV", unit="group")):
+            if entry is None:
+                dname = d_files[gi]
+                group = dname[:-len("_D_matrix.csv")]
+                _, chrom, number, pos = group.split("_")
+            else:
+                group, chrom, pos = entry.name, entry.output_chrom, entry.start
+                dname = group + "_D_matrix.csv"
+                if entry.excluded:
+                    for _ in _group_records(records, group, chrom, pos, entry.variants,
+                                            (v.source_row for v in entry.variants)):
+                        pass
+                    continue
             frame = pd.read_csv(folder / dname, index_col=0)
             if not frame.isin([0, 1]).all().all() or frame.empty:
                 raise ValueError(f"{group}: invalid D matrix")

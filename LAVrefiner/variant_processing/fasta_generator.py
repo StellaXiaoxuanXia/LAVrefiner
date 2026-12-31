@@ -113,19 +113,21 @@ def generate_fasta_sequences(
         start = group.start - 1
         end = group.end
         with pysam.FastaFile(config.ref_fasta) as _fa:
-            ref_seq = _fa.fetch(chrom, start, end).upper()
+            ref_name = config.contigs.by_name[chrom].reference if config.contigs else chrom
+            ref_seq = _fa.fetch(ref_name, start, end).upper()
             max_insertions, has_insertion = get_max_insertions(group.variants, start)
             ref_seq_adjusted = adjust_reference_for_insertions(ref_seq, max_insertions)
             seq_length = len(ref_seq_adjusted)
             variant_results = []
 
+        group_name = group.name or f"Group_{chrom}_{i}_{group.start}"
+        _, token, number, _ = group_name.split("_")
         for variant in group.variants:
             var_seq, poly_ins = adjust_variants_for_insertions(ref_seq, max_insertions, variant, start)
-            var_id = f"Variant_{chrom}_{i}_{variant.start}_{variant.end}"
+            var_id = f"Variant_{token}_{number}_{variant.start}_{variant.end}"
             variant_results.append((var_id, var_seq, poly_ins))
 
         bp_to_process = (len(group.variants) + 1) * seq_length
-        group_name = f"Group_{chrom}_{i}_{group.start}"
         return chrom, i, group, group_name, ref_seq_adjusted, variant_results, has_insertion, bp_to_process
 
     with open(output_fasta, 'w') as fasta_out:

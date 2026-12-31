@@ -8,6 +8,7 @@ from tqdm import tqdm
 from pathlib import Path
 from collections import OrderedDict, deque
 from contextlib import nullcontext
+from ..contigs import token_order
 from ..utils.logging_utils import get_logger, log_tqdm_summary
 from concurrent.futures import ThreadPoolExecutor
 
@@ -31,12 +32,14 @@ def num_to_base(n):
     return reverse_map.get(n, "-")
 
 # === FASTA Input Utilities ===
+
+
 def parse_filename_metadata(filename):
-    pattern = r"Group_(\d+)_(\d+)_(\d+)_aligned\.fasta"
+    pattern = r"Group_([A-Za-z0-9]+)_(\d+)_(\d+)_aligned\.fasta"
     match = re.search(pattern, filename)
     if match:
         return {
-            "chrom": int(match.group(1)),
+            "chrom": match.group(1),
             "group_num": int(match.group(2)),
             "pos": int(match.group(3))
         }
@@ -341,9 +344,10 @@ def save_meta_csv(meta_list, out_path):
     
     def sort_key(x):
         gname = x[0]
-        m = re.search(r'Group_(\d+)_(\d+)_(\d+)_rLAV(\d+)', gname)
+        m = re.search(r'Group_([A-Za-z0-9]+)_(\d+)_(\d+)_rLAV(\d+)', gname)
         if m:
-            chrom, idx, pos, rlav_i = map(int, m.groups())
+            chrom = token_order(m[1])
+            idx, pos, rlav_i = map(int, m.groups()[1:])
             return (chrom, idx, pos, rlav_i)
         return (999, 999, 999, 999)
 
@@ -403,7 +407,7 @@ def rLAV_generator(out: str, has_insertion_dict: dict, threads: int = 16,
                 writer.writerow([rid, repr(meta)])
             pbar.update(1)
 
-        for name in sorted(has_insertion_dict, key=lambda n: tuple(map(int, n.split("_")[1:]))):
+        for name in sorted(has_insertion_dict, key=lambda n: (token_order(n.split("_")[1]), int(n.split("_")[2]))):
             path = folder / f"{name}_aligned.fasta"
             info = dict(path=str(path), meta=parse_filename_metadata(path.name))
             pending.append((name, executor.submit(_components, info, has_insertion_dict, tr_groups)))

@@ -1,7 +1,7 @@
 import pysam
 import logging
 import click
-import re
+from ..contigs import alias_index, strip_chr
 
 
 def abort_vcf_read(error):
@@ -26,21 +26,6 @@ def check_chromosomes(vcf_chroms, ref_path: str):
         logger.warning("No variants found in VCF. Skipping chromosome consistency check.")
         return
 
-    # STEP 2: Detect "chr"
-    if any(chrom.startswith("chr") for chrom in vcf_chroms):
-        logger.warning("Detected 'chr' prefix in chromosome names. Please encode them as integers.")
-        raise click.Abort()
-
-    # STEP 3: Check chromosome ID
-    non_integer_chroms = sorted([c for c in vcf_chroms if not re.fullmatch(r"\d+", c)])
-    if non_integer_chroms:
-        logger.error("Detected non-integer chromosome names in VCF:")
-        for chrom in non_integer_chroms:
-            logger.error(f"  - {chrom}")
-        logger.error("Please encode all chromosome names as integers.")
-        raise click.Abort()
-
-    # STEP 4: Contract chromosome ID of FASTA file
     try:
         with pysam.FastaFile(ref_path) as ref:
             ref_chroms = set(ref.references)
@@ -49,7 +34,8 @@ def check_chromosomes(vcf_chroms, ref_path: str):
         raise click.Abort()
 
     # STEP 5: Compare with VCF to make sure that matches
-    missing = sorted(chrom for chrom in vcf_chroms if chrom not in ref_chroms)
+    references = alias_index(ref_chroms, "FASTA")
+    missing = sorted(chrom for chrom in vcf_chroms if strip_chr(chrom) not in references)
     if missing:
         logger.error("The following chromosomes are present in the VCF but missing from the reference FASTA:")
         for chrom in missing:

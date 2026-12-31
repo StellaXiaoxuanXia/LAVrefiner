@@ -81,13 +81,21 @@ Use a fresh output directory for each input and version. When running the steps 
 ## Input
 
 * **VCF** — Supply a sorted, bgzip-compressed Variant Call Format file (`.vcf.gz`) with a `.tbi` or `.csi` index. Normalize and left-align the variants, and split multiallelic records into biallelic records before refinement (e.g., with `bcftools norm`). Sequence construction uses the first ALT allele.
-* **Reference FASTA** — Use the same reference assembly and chromosome identifiers as in the VCF. For `run-all`, use numeric chromosome names such as `1`, `2` and `3`. Encode X and Y consistently, e.g., as `23` and `24`. The reference check rejects `chr1`, `X` and `chrX`.
+* **Reference FASTA** — Use the same assembly as the VCF and TR database. Names can differ by one lowercase `chr` prefix across files (e.g., `chr22` and `22`). Within each file use one spelling per contig. X, Y and scaffold names are supported. X and 23 remain distinct.
 * **Genotypes (GT)** — Use diploid calls for genotype projection. Both phased (`1|0`) and unphased (`0/1`) calls are supported. Keep the phase set (`PS`) field when available. We recommend QC of the input genotypes because missing calls can propagate to the rLAVs.
 * **TR database** — For TR-aware alignment or motif dosage, use the [TRCompDB](https://zenodo.org/records/13263615) VCF matching your reference assembly. We recommend the `oriMotifs` file for its broader selection of motifs. Supply the local path with `--tr-vcf`.
 
-Use explicit sequence alleles for insertions. A symbolic `<INS>` is rejected even when flanking sequence tags are present. They do not uniquely specify the full insertion. With a reference FASTA, refinement checks the bounds and REF of every record, ignoring letter case. Original source records retain their spelling.
+Use explicit sequence alleles for insertions. A symbolic `<INS>` is rejected even when flanking sequence tags are present. They do not uniquely specify the full insertion. With a reference FASTA, refinement checks the bounds and REF of every record, ignoring letter case. By default, output VCFs omit the `chr` prefix. Use `--chrom-style keep` with `run-all` or `process-vcf` to retain the input names. Standalone QC and dosage keep their input names. Genotype projection remains diploid, including on X and Y.
 
 Complex LAVs are retained in `nLAV.vcf` without refinement. These include records where the reference allele (REF) and alternative allele (ALT) start with different bases or both exceed 1 bp.
+
+### Checking groups before alignment
+
+Use `stats` or `process-vcf` to preview groups containing insertions of at least 50,000 bp. All groups run by default. To skip a group, pass its exact ID from the log to `run-all` or `align`, for example `--exclude Group_22_3_100`. Repeat the option for additional groups. In staged runs, `make-rlav` reads `excluded_groups.json` from the output directory.
+
+**Exclusion applies to the whole group**, including overlapping deletions. The log gives the retained source rows in `oLAV.vcf`. These variants have no alignment, rLAV or matrices, so combining nLAV and rLAV omits them. Other group IDs stay unchanged.
+
+Use `--phase-qc` with `process-vcf` or `run-all` for an additional scan of input phase conflicts, including excluded groups. See [input checks](docs/warnings.md#input-checks).
 
 ### VCF Example
 
@@ -207,6 +215,8 @@ The two output tables, `*.copy_number_exact.tsv` and `*.motif_dosage_exact.tsv`,
 | `nLAV.vcf` | Non-overlapping LAVs and records passed through without refinement, including inversions and complex alleles. |
 | `oLAV.vcf` | Original records in overlapping groups, including repeated records. |
 | `SNP.vcf` | SNP records in input order, written when present. |
+| `contig_map.tsv` | VCF dictionary order, input names, group tokens, output names and FASTA matches. Numeric names up to 64 digits, X, Y, M and MT retain their tokens. Scaffolds use C followed by their dictionary rank. |
+| `phase_qc.json` | Aggregate source-pair and group counts with `--phase-qc`. |
 | `rLAV_meta.csv` | rLAV metadata including 1-based inclusive alignment ranges. See the [poly-INS example](#reading-multiple-insertions-at-one-breakpoint-poly-ins). |
 | `alignment_results/` | Aligned sequences for each group and TR annotations where applicable. |
 | `matrix_results/` | D for each group, plus X and T when requested. |

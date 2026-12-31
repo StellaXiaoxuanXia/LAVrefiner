@@ -3,6 +3,7 @@ import gzip
 from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 import pysam
+from ..contigs import alias_index, register_name
 from collections import defaultdict
 from tqdm import tqdm
 import concurrent.futures
@@ -166,11 +167,15 @@ def run_dosage(vcf_path, tr_db_path, out_dir, prefix, threads=1, *, log_path=Non
     # A symbolic allele can occur after many completed loci. Keep the previous
     # tables intact until the entire input has been accepted.
     with TemporaryDirectory(dir=out_dir) as staging:
-        tables, skipped_snps = _write_dosage(vcf_path, tr_db_path, staging, "tmp", threads)
+        tables, skipped_snps, no_gt = _write_dosage(vcf_path, tr_db_path, staging, "tmp", threads)
         paths = {key: os.path.join(out_dir, prefix + os.path.basename(src).removeprefix("tmp"))
                  for key, src in tables.items()}
         for key, src in tables.items():
             os.replace(src, paths[key])
+    if no_gt:
+        logger.warning("WARNING  [NO_GT_FIELD] %d indel record(s) without FORMAT/GT. "
+                       "Check source genotypes. Details: %s", no_gt,
+                       os.path.abspath(os.path.join(out_dir, "pipeline_error.log")))
     if skipped_snps:
         noun = "record" if skipped_snps == 1 else "records"
         lines = [f"Skipped {skipped_snps:,} SNP {noun} for copy number and motif dosage.",
@@ -193,6 +198,10 @@ def _write_dosage(vcf_path, tr_db_path, out_dir, prefix, threads, *, legacy_bial
         vcf = stack.enter_context(pysam.VariantFile(vcf_path, threads=threads))
         samples = list(vcf.header.samples)
         n_samp = len(samples)
+        if not samples:
+            raise ValueError("Dosage requires sample columns. Use run-all for structure-only analysis.")
+        aliases = alias_index(vcf.header.contigs, "dosage VCF")
+        no_gt = 0
         EXACT_HEADER = ['#CHROM', 'POS', 'ID', 'REPEAT_UNIT', 'REPEAT_LENGTH'] + samples
         fcn_ex = stack.enter_context(open(paths['cn_ex'], 'w'))
         fmd_ex = stack.enter_context(open(paths['md_ex'], 'w'))
@@ -234,7 +243,9 @@ def _write_dosage(vcf_path, tr_db_path, out_dir, prefix, threads, *, legacy_bial
             processed_loci += len(batch)
             batch.clear()
 
-        for rec in tqdm(vcf.fetch(), desc="Processing VCF variants", unit=" vars", dynamic_ncols=True):
+        records = tqdm(vcf.fetch(), desc="Processing VCF variants", unit=" vars", dynamic_ncols=True)
+        for row, rec in enumerate(records, 1):
+            register_name(aliases, rec.chrom, "dosage VCF")
             chrom, pos, ref, alt = rec.chrom, rec.pos, rec.ref, rec.alts[0] if rec.alts else None
             if alt is None: continue
             for allele in rec.alts:
@@ -251,6 +262,10 @@ def _write_dosage(vcf_path, tr_db_path, out_dir, prefix, threads, *, legacy_bial
                 skipped_snps += 1
                 continue
 
+            if "GT" not in rec.format:
+                no_gt += 1
+                logger.warning("[NO_GT_FIELD] input_row=%d locus=%s:%d", row, chrom, pos,
+                               extra={"detail_only": True})
             if current_chrom != chrom:
                 batch.extend(active_loci.values())
                 active_loci.clear()
@@ -327,4 +342,4 @@ def _write_dosage(vcf_path, tr_db_path, out_dir, prefix, threads, *, legacy_bial
 
     print()
     logger.info(f"Dosage calculation complete. Successfully processed {processed_loci} TR loci.")
-    return paths, skipped_snps
+    return paths, skipped_snps, no_gt

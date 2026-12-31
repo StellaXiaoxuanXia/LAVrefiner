@@ -169,7 +169,8 @@ def run_tr_core(sequences: List[str], motifs: List[str]) -> Tuple[Dict[str, str]
     return aligned_strings, aligned_tr_strings, avg_score
 
 
-def align_group(threads: str, group_name: str, sequences: List[str], align_dir: Path, log_dir: Path, has_insertion: bool, poly_ins_list, config, tr_vcf: str = None) -> AlignmentResult:
+def align_group(threads: str, group_name: str, sequences: List[str], align_dir: Path, log_dir: Path, has_insertion: bool, poly_ins_list, config, tr_vcf: str = None,
+                contig_name=None) -> AlignmentResult:
     """
     Align a single group.
     """
@@ -180,7 +181,7 @@ def align_group(threads: str, group_name: str, sequences: List[str], align_dir: 
 
     try:
         parts = group_name.split('_')
-        chrom = parts[1]
+        chrom = contig_name or parts[1]
         pos = int(parts[3])
     except:
         pos = 0
@@ -348,6 +349,10 @@ def run_alignments(config, fasta_file: str, has_insertion_dict: Dict[str, bool],
     # Build a missing disk cache once, before workers can race to create it.
     # Pin the annotation snapshot once for the whole pool, not once per group.
     config = copy(config)
+    # Only send the current contig to each worker, even with many scaffolds.
+    contigs = config.contigs
+    config.contigs = None
+    names = {c.token: name for name, c in contigs.by_name.items()} if contigs else {}
     config._tr_database_id = VcfIndexManager.database_id(tr_vcf) if tr_vcf else None
     initialize_tr_worker(tr_vcf, config._tr_database_id)
     failures = []
@@ -369,7 +374,8 @@ def run_alignments(config, fasta_file: str, has_insertion_dict: Dict[str, bool],
                 has_insertion_dict.get(ordered_items[idx][0], False),
                 poly_ins_list,
                 config,
-                tr_vcf 
+                tr_vcf,
+                names.get(ordered_items[idx][0].split("_")[1]),
             ): idx
             for idx in range(total)
         }

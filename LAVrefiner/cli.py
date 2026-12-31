@@ -1,4 +1,5 @@
 import os
+import csv
 import multiprocessing as mp
 import tempfile
 from contextlib import contextmanager
@@ -11,12 +12,14 @@ import logging
 import datetime
 from pathlib import Path
 from .config import Config
+from .variant_processing import preflight
 from .utils.logging_utils import *
 from .genotype.genotype_mapper import *
+from .genotype.phase_qc import check_groups
 from .genotype.matrix_generator import *
 from .rLAV.rLAV_generator import rLAV_generator
 from .alignment.alignment import run_alignments
-from .exceptions import AlignmentError
+from .exceptions import AlignmentError, InputError
 from .utils.file_utils import check_vcf_vs_fasta
 from .variant_processing.fasta_generator import generate_fasta_sequences
 from .variant_processing.vcf_parser import process_variants, filter_vcf, make_oLAV, count_overlapping_variants
@@ -63,6 +66,13 @@ def common_options(require_ref: bool = True):
     return decorator
 
 
+phase_option = click.option("--phase-qc", is_flag=True, help="Report phase risks in source groups.")
+chrom_option = click.option("--chrom-style", type=click.Choice(["strip-chr", "keep"]),
+                            default="strip-chr", help="Remove one chr prefix or keep VCF names.")
+exclude_option = click.option("--exclude", multiple=True, metavar="GROUP",
+                              help="Skip a whole mixed Group before alignment. Repeat for more groups.")
+
+
 mafft_option = click.option(
     "--mafft", metavar="PATH",
     help="Override bundled MAFFT 7.526 with an executable path or command name.",
@@ -105,6 +115,7 @@ def stats(vcf: str, out: str, threads: int, write_matrix: bool, tr_vcf):
         multi_bp, percentage_lav_overlapped, \
         single_group, inv_count, variant_count, snp_groups = process_variants(config)
 
+        preflight.preview(grouped_variants_list, Path(out) / "stats.log")
         stats_dict = {
             "Total variants": f"{variant_count:,}",
             "INV count": f"{inv_count:,}",
@@ -222,6 +233,8 @@ def _project_groups(out, groups, write_matrix, *, staging=None):
         groups=groups, write_matrix=write_matrix, staging=staging)
     if not groups:
         logger.info("No overlapping groups found. No matrices were written.")
+    elif all(g.excluded for g in groups):
+        logger.info("All groups excluded. No matrices were written.")
     elif write_matrix and staging is None:
         click.echo("D, X, and T matrices successfully generated.")
     logger.info(f"rLAV count: {count:,}")
@@ -232,7 +245,8 @@ def _project_groups(out, groups, write_matrix, *, staging=None):
 @cli.command("align")
 @common_options(require_ref=True)
 @mafft_option
-def align_time(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_vcf: str = None, mafft: str = None):
+@exclude_option
+def align_time(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_vcf: str = None, mafft: str = None, exclude=()):
     """Do alignment of overlapping LAVs"""
     setup_logging(Path(out) / "align.log")
     start_time = time.time()
@@ -247,8 +261,10 @@ def align_time(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, t
     grouped_variants_list, _, _, _, \
     _, _, _, _ = process_variants(config)
 
+    preflight.preview(grouped_variants_list, Path(out) / "align.log")
+    active = preflight.plan(grouped_variants_list, exclude)
     grouped_variants_dict = {}
-    for group in grouped_variants_list:
+    for group in active:
         grouped_variants_dict.setdefault(group.chrom, []).append(group)
     total_groups = sum(len(groups) for groups in grouped_variants_dict.values())
     logger.info(f"Overlapping variants grouped: {total_groups:,} groups")
@@ -263,12 +279,14 @@ def align_time(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, t
     alignments_config = Config(grouped_variants_file=fasta_path, ref_fasta=ref, output_dir=out, threads=threads, mafft=mafft)
     
     try:
+        alignments_config.contigs = config.contigs
         alignment_results = run_alignments(alignments_config, fasta_path, has_insertion_dict, poly_ins_list, tr_vcf=tr_vcf)
     except AlignmentError as exc:
         logger.error("Alignment failed: %s", exc)
         raise click.Abort() from exc
     
     _cache_tr_metadata(out, alignment_results)
+    preflight.save_plan(out, grouped_variants_list)
     logger.info("Alignments completed. Results saved in 'alignment_results' directory.")    
     end_time = time.time()
     total_time = end_time - start_time
@@ -277,7 +295,7 @@ def align_time(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, t
     log_step(f"Total runtime: {int(hours)}:{int(minutes):02d}:{int(seconds):02d}")
 
 
-def _read_groups(vcf, ref, out, threads, tr_vcf):
+def _read_groups(vcf, ref, out, threads, tr_vcf, chrom_style="strip-chr"):
     """Check contigs during grouping, including records that pass through."""
     try:
         config = Config(vcf_file=vcf, ref_fasta=ref, output_dir=out, threads=threads, tr_vcf=tr_vcf)
@@ -286,13 +304,16 @@ def _read_groups(vcf, ref, out, threads, tr_vcf):
         if ref:
             check_vcf_vs_fasta(vcf, ref)
         raise
+    config.chrom_style = chrom_style
     return config, process_variants(config, validate_reference=bool(ref))
 
 
 @cli.command("process-vcf")
 @common_options(require_ref=False)
 @click.option('--ref', default=None, help='Reference FASTA file (optional, also used to resolve symbolic alleles)')
-def process_vcf(vcf: str, out: str, threads: int, write_matrix: bool, tr_vcf: str = None, ref: str = None):
+@chrom_option
+@phase_option
+def process_vcf(vcf: str, out: str, threads: int, write_matrix: bool, tr_vcf: str = None, ref: str = None, chrom_style="strip-chr", phase_qc=False):
     """Process overlapping variants, group them, and generate nLAVs, oLAVs. 
     This step produces oLAV.vcf and nLAV.vcf."""
     setup_logging(Path(out) / "process_vcf.log")
@@ -304,9 +325,11 @@ def process_vcf(vcf: str, out: str, threads: int, write_matrix: bool, tr_vcf: st
         log_thread_info(threads)
 
         log_step("Processing VCF")
-        config, result = _read_groups(vcf, ref, out, threads, tr_vcf)
+        config, result = _read_groups(vcf, ref, out, threads, tr_vcf, chrom_style)
         (grouped_variants_list, single_lav_count, multi_bp, percentage_lav_overlapped,
          single_group, inv_count, variant_count, snp_groups) = result
+        config.contigs.write(Path(out) / "contig_map.tsv")
+        preflight.preview(grouped_variants_list, Path(out) / "process_vcf.log")
 
         est_time = multi_bp / 3000
         hours, remainder = divmod(est_time, 3600)  
@@ -318,7 +341,9 @@ def process_vcf(vcf: str, out: str, threads: int, write_matrix: bool, tr_vcf: st
         _ = filter_vcf(config, single_group, snp_groups)
 
         click.echo("Processing overlapping LAVs (oLAVs) and generating oLAV.vcf...")
-        make_oLAV(config, grouped_variants_list) # make oLAV.vcf
+        make_oLAV(config, grouped_variants_list)
+        if phase_qc:
+            check_groups(out, grouped_variants_list)
         
         stats = {
                     "Total variants": f"{variant_count:,}",
@@ -498,7 +523,10 @@ def _replay(config, single, snps, groups):
 @cli.command("run-all")
 @common_options(require_ref=True)
 @mafft_option
-def run_all(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_vcf: str = None, mafft: str = None):
+@exclude_option
+@chrom_option
+@phase_option
+def run_all(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_vcf: str = None, mafft: str = None, exclude=(), chrom_style="strip-chr", phase_qc=False):
     """Execute the complete variant processing pipeline."""
     setup_logging(Path(out) / "run-all.log")
     writedown = write_matrix
@@ -510,11 +538,16 @@ def run_all(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_v
         log_thread_info(threads)
 
         log_step("Step 1 Processing VCF")
-        config, result = _read_groups(vcf, ref, out, threads, tr_vcf)
+        config, result = _read_groups(vcf, ref, out, threads, tr_vcf, chrom_style)
         (grouped_variants_list, single_lav_count, multi_bp, percentage_lav_overlapped,
          single_group, inv_count, variant_count, snp_groups) = result
 
-        total_groups = len(grouped_variants_list)
+        active = preflight.plan(grouped_variants_list, exclude)
+        config.contigs.write(Path(out) / "contig_map.tsv")
+        preflight.preview(active, Path(out) / "run-all.log")
+        total_groups = len(active)
+        if exclude:
+            multi_bp = sum(abs(len(v.ref) - len(v.alt[0])) for g in active for v in g.variants)
 
         est_time = multi_bp / 3000
         hours, remainder = divmod(est_time, 3600)  
@@ -524,7 +557,7 @@ def run_all(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_v
 
         with _replay(config, single_group, snp_groups, grouped_variants_list) as budget:
             grouped_variants_dict = {}
-            for group in grouped_variants_list:
+            for group in active:
                 grouped_variants_dict.setdefault(group.chrom, []).append(group)
 
             logger.info(f"Overlapping variants grouped: {total_groups:,} groups")
@@ -539,9 +572,11 @@ def run_all(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_v
                 logger.info(f"TR Mode Enabled within Alignment Engine. Using DB: {tr_vcf}")
 
             alignments_config = Config(grouped_variants_file=fasta_path, ref_fasta=ref, output_dir=out, threads=budget(), mafft=mafft)
+            alignments_config.contigs = config.contigs
             alignment_results = run_alignments(alignments_config, fasta_path, has_insertion_dict, poly_ins_list, tr_vcf=tr_vcf)
 
             tr_metadata = _cache_tr_metadata(out, alignment_results)
+            preflight.save_plan(out, grouped_variants_list)
             logger.info("Alignments completed.")
 
             log_step("Step 3 Generating rLAVs")
@@ -561,8 +596,10 @@ def run_all(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_v
         if budget.staging is None:
             log_step("Step 4 Genotype Mapping and VCF Generation")
             rLAV_count = _project_groups(out, grouped_variants_list, writedown)
-        elif writedown:
+        elif writedown and active:
             click.echo("D, X, and T matrices successfully generated.")
+        if phase_qc:
+            check_groups(out, grouped_variants_list)
         click.echo("Pipeline execution completed!")
 
         stats = {
@@ -572,7 +609,7 @@ def run_all(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_v
             "Excluded SNP count": f"{len(snp_groups)}",
             "Overlapping LAVs": f"{count_overlapping_variants(grouped_variants_list):,}",
             "Overlapping LAVs percentage": f"{percentage_lav_overlapped:.2f}%",
-            "Total variant groups": f"{total_groups:,}",
+            "Total variant groups": f"{len(grouped_variants_list):,}",
             "Final rLAV count": f"{rLAV_count:,}",
             "Mode": "TR-Aware" if tr_vcf else "Standard"
         }  
@@ -587,6 +624,9 @@ def run_all(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_v
 
     except click.Abort:
         raise
+    except InputError as e:
+        logger.error("Critical error in run-all: %s", e)
+        raise click.Abort() from e
     except Exception as e:
         logger.error(f"Critical error in run-all: {str(e)}", exc_info=True)
         raise click.Abort()
@@ -608,10 +648,16 @@ def make_rLAV(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr
     _, percentage_lav_overlapped, \
     _, inv_count, variant_count, snp_groups = process_variants(config)
 
+    mapping = Path(out) / "contig_map.tsv"
+    if mapping.exists():
+        names = {row["input"]: row["output"] for row in csv.DictReader(mapping.read_text().splitlines(), delimiter="\t")}
+        for group in grouped_variants_list:
+            group.output_chrom = names[group.chrom]
     log_step("Step 2 Converting to VCF format and generating matrices")
 
+    active = preflight.load_plan(out, grouped_variants_list)
     grouped_variants_dict = {}
-    for group in grouped_variants_list:
+    for group in active:
         grouped_variants_dict.setdefault(group.chrom, []).append(group)
     total_groups = sum(len(groups) for groups in grouped_variants_dict.values())
     logger.info(f"Overlapping variants grouped: {total_groups:,} groups")
@@ -641,7 +687,7 @@ def make_rLAV(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr
         "Excluded SNP count": f"{len(snp_groups)}",
         "Overlapping LAVs": f"{count_overlapping_variants(grouped_variants_list):,}",
         "Overlapping LAVs percentage": f"{percentage_lav_overlapped:.2f}%",
-        "Total variant groups": f"{total_groups:,}",
+        "Total variant groups": f"{len(grouped_variants_list):,}",
         "Final rLAV count": f"{rLAV_count:,}"
     }
 
@@ -745,6 +791,9 @@ def dosage_command(vcf, tr_vcf, out, prefix, threads):
             stats=stats
         )
         
+    except ValueError as e:
+        logger.error("Dosage input error: %s", e)
+        raise click.Abort() from e
     except Exception as e:
         logger.error(f"Error in dosage module: {str(e)}", exc_info=True)
         raise click.Abort()

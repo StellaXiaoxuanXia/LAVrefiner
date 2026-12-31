@@ -1,4 +1,7 @@
 import os
+import re
+from pathlib import Path
+from ..contigs import ContigTable, token_order, output_line
 import pysam
 import click
 from tqdm import tqdm
@@ -6,7 +9,7 @@ from dataclasses import dataclass, field
 from ..exceptions import InputError
 from .parallel_vcf import parallel_records
 from ..utils.file_utils import abort_vcf_read, check_chromosomes
-from typing import Dict, List, Tuple
+from typing import List
 from ..utils.logging_utils import get_logger, log_tqdm_summary
 
 
@@ -29,6 +32,9 @@ class Variant:
 class VariantGroup:
     def __init__(self, chrom: str):
         self.chrom = chrom
+        self.name = None
+        self.output_chrom = chrom
+        self.excluded = False
         self.variants = []
         self.start = float('inf')
         self.end = 0
@@ -63,20 +69,40 @@ def _source_records(vcf, chromosomes=None):
         raise
 
 
-def parse_chrom(chrom: str) -> int:
-    """
-    Convert the chromosome string to an integer that reflects a more natural
-    ordering (e.g., 1 < 2 < ... < 10 < X < Y, etc.). 
-    """
-    # Remove common prefix like 'chr' if present
-    if chrom.startswith("chr"):
-        chrom = chrom[3:]
-    
-    try:
-        return int(chrom)
-    except ValueError:
-        logger.error(f"Non-standard chromosome name detected, chrom: {chrom}. Please encode it as an integer manually.")
-        raise click.Abort()
+_INFO_END = re.compile(r"(?:^|;)END=([+-]?[0-9]+)(?=;|$)")
+
+
+def _check_declared_end(row, record):
+    """Check the reported END, which pysam hides behind the resolved stop."""
+    if hasattr(record, "end_info"):
+        info = record.end_info
+    elif "END" in record.header.info:
+        info = str(record).split("\t", 8)[7]
+    else:
+        return None
+    match = _INFO_END.search(info)
+    if not match or (declared := int(match[1])) >= record.pos:
+        return None
+
+    alts = record.alts or ()
+    alt = alts[0] if len(alts) == 1 else ""
+    if alts and all(re.fullmatch("[ACGTNacgtn]+", a) for a in alts):
+        inferred, source = record.pos + len(record.ref) - 1, "REF"
+    elif alt.startswith(("<INS>", "<INS:")) and len(record.ref) == 1:
+        # An insertion does not consume SVLEN reference bases.
+        inferred, source = record.pos, "INS_anchor"
+    else:
+        svlen = record.info.get("SVLEN") if "SVLEN" in record.info else None
+        if isinstance(svlen, tuple):
+            svlen = svlen[0] if len(svlen) == 1 else None
+        if (not re.fullmatch(r"<(?:DEL|INV|DUP|CNV)(?::[^>]+)?>", alt)
+                or type(svlen) is not int or not svlen):
+            raise InputError(
+                f"Cannot infer END at input row {row} ({record.chrom}:{record.pos}): "
+                f"END={declared} precedes POS. Check INFO/END and SVLEN."
+            )
+        inferred, source = record.pos + abs(svlen), "SVLEN"
+    return declared, inferred, source
 
 
 def count_overlapping_variants(groups) -> int:
@@ -84,10 +110,10 @@ def count_overlapping_variants(groups) -> int:
     return sum(len(group.variants) for group in groups)
 
 
-def process_variants(config, *, validate_reference=False) -> List[VariantGroup]:
+def process_variants(config, *, validate_reference=False):
     """
     Process a VCF file, sorting all variants by chromosome order 
-    (using parse_chrom) and by their start coordinate, and then grouping 
+    and by their start coordinate, and then grouping
     overlapping variants into VariantGroup objects.
     """
     try:
@@ -125,18 +151,42 @@ def process_variants(config, *, validate_reference=False) -> List[VariantGroup]:
         try:
             if config.ref_fasta:
                 reference = pysam.FastaFile(config.ref_fasta)
+            header = vcf.header
+            config.contigs = table = ContigTable(vcf.header, reference, config.chrom_style)
+            inferred_count = no_gt = 0
+            has_samples = bool(vcf.header.samples)
             var_bp_all = 0
             var_bp_max = 0
             for source_row, offset, record in records:
                 chrom, pos = record.chrom, record.pos
+                contig = table.add(chrom)
+                ref_name = contig.reference
+                correction = _check_declared_end(source_row, record)
+                if correction:
+                    declared, span, method = correction
+                    inferred_count += 1
+                    logger.warning("[END_INFERRED] input_row=%d locus=%s:%d END=%d inferred_END=%d via=%s",
+                                   source_row, chrom, pos, declared, span, method, extra={"detail_only": True})
+                else:
+                    span = record.stop
+                if has_samples and "GT" not in record.format:
+                    no_gt += 1
+                    logger.warning("[NO_GT_FIELD] input_row=%d locus=%s:%d", source_row, chrom, pos,
+                                   extra={"detail_only": True})
                 if any(a.upper() == '<INS>' for a in record.alts):
                     raise InputError(f"{chrom}:{pos}: symbolic <INS> requires a sequence-resolved ALT. "
                                      "Flanking sequences cannot establish the full insertion.")
                 if reference is not None:
                     end = pos + len(record.ref) - 1
-                    if pos < 1 or end > reference.get_reference_length(chrom):
+                    if ref_name is None:
+                        raise InputError(f"{chrom} missing from the reference FASTA.")
+                    length = reference.get_reference_length(ref_name)
+                    declared_length = vcf.header.contigs[chrom].length if chrom in vcf.header.contigs else None
+                    if declared_length is not None and declared_length != length:
+                        table.length_overrides[chrom] = length
+                    if pos < 1 or max(end, span) > length:
                         raise InputError(f"{chrom}:{pos}: REF outside FASTA bounds (row {source_row}).")
-                    if reference.fetch(chrom, pos - 1, end).upper() != record.ref.upper():
+                    if reference.fetch(ref_name, pos - 1, end).upper() != record.ref.upper():
                         raise InputError(f"{chrom}:{pos}: REF does not match FASTA (row {source_row}).")
                 if list(record.alts) == ['<INV>']:
                     inv = Variant(
@@ -152,16 +202,16 @@ def process_variants(config, *, validate_reference=False) -> List[VariantGroup]:
                 elif list(record.alts) == ['<DEL>']:
                     if reference is None:
                         raise InputError(f"{chrom}:{pos}: symbolic <DEL> requires --ref.")
-                    if not pos < record.stop <= reference.get_reference_length(chrom):
+                    if not pos < span <= length:
                         raise InputError(f"{chrom}:{pos}: invalid <DEL> end or outside FASTA bounds.")
-                    ref_seq = reference.fetch(chrom, pos - 1, record.stop).upper()
+                    ref_seq = reference.fetch(ref_name, pos - 1, span).upper()
                     alt_base = ref_seq[0]
 
                     variant = Variant(
                         source_row=source_row, _offset=offset,
                         chrom=record.chrom,
                         start=record.pos,
-                        end=record.stop,
+                        end=span,
                         ref=ref_seq,
                         alt=[alt_base]
                     )
@@ -289,8 +339,22 @@ def process_variants(config, *, validate_reference=False) -> List[VariantGroup]:
 
     if validate_reference:
         check_chromosomes(chromosomes, config.ref_fasta)
+    log_path = Path(config.output_dir).resolve() / "pipeline_error.log"
+    for name, length in table.length_overrides.items():
+        logger.warning("[CONTIG_LENGTH] contig=%s VCF=%s FASTA=%s", name, header.contigs[name].length,
+                       length, extra={"detail_only": True})
+    if table.length_overrides:
+        logger.warning("WARNING  [CONTIG_LENGTH] %d contig length(s) differ. Using FASTA lengths. "
+                       "Verify assembly and VCF export. Details: %s", len(table.length_overrides), log_path)
+    if inferred_count:
+        logger.warning("WARNING  [END_INFERRED] %d reversed END value(s) inferred. "
+                       "Check INFO/END and SVLEN. Details: %s", inferred_count, log_path)
+    if no_gt:
+        logger.warning("WARNING  [NO_GT_FIELD] %d record(s) without FORMAT/GT. "
+                       "Check source genotypes before projection. Details: %s", no_gt, log_path)
+    order = {name: token_order(c.token) for name, c in table.by_name.items()}
     del sites
-    all_variants.sort(key=lambda v: (parse_chrom(v.chrom), v.start))
+    all_variants.sort(key=lambda v: (order[v.chrom], v.start))
 
     # Filter abnormal variants
     variant_groups = []
@@ -401,12 +465,20 @@ def process_variants(config, *, validate_reference=False) -> List[VariantGroup]:
                     multi_var_bp_max = multi_var_bp
                     variant_max = variant
 
+    numbering = {}
+    for group in multi_group:
+        c = table.by_name[group.chrom]
+        number = numbering[group.chrom] = numbering.get(group.chrom, 0) + 1
+        group.name = f"Group_{c.token}_{number}_{group.start}"
+        group.output_chrom = c.output
+        group.excluded = False
+
     overlapping_count = count_overlapping_variants(multi_group)
     non_snp_count = variant_count - snp_count
     percentage_lav_overlapped = (
         100.0 * overlapping_count / non_snp_count if non_snp_count else 0.0
     )
-    single_group.sort(key=lambda g: (parse_chrom(g.chrom), g.start, g.variants[0].source_row))
+    single_group.sort(key=lambda g: (order[g.chrom], g.start, g.variants[0].source_row))
     logger.info(f"Total base pairs to be processed: {var_bp_all:,}, max per variant: {var_bp_max:,}")
     logger.info(f"After grouping: {multi_var_bp_all:,} base pairs, max per variant: {multi_var_bp_max:,}")
     if variant_max:
@@ -425,10 +497,20 @@ def _write_group_vcf(config, groups, name):
     with pysam.VariantFile(config.vcf_file) as vcf:
         if vcf.format != "VCF":
             raise InputError("Expected a VCF file.")
+        declared = set(vcf.header.contigs)
+        if config.contigs is None:
+            config.contigs = ContigTable(vcf.header, None, config.chrom_style)
+            for group in groups:
+                config.contigs.add(group.chrom)
         reader = pysam.BGZFile if vcf.compression == "BGZF" else open
     with reader(str(config.vcf_file), "rb") as src, open(path, "wb") as out:
         # BGZFile strips line breaks, while plain file iteration keeps them.
         for line in src:
+            if line.startswith(b"#CHROM\t"):
+                for key, c in config.contigs.by_name.items():
+                    if key not in declared:
+                        out.write(f"##contig=<ID={c.output}>\n".encode())
+            line = output_line(line, config.contigs)
             out.write(line if line.endswith(b"\n") else line + b"\n")
             if line.startswith(b"#CHROM\t"):
                 break
@@ -449,6 +531,7 @@ def _write_group_vcf(config, groups, name):
                 prefix = f"{variant.chrom}\t{variant.start}\t".encode()
                 if not variant.source_row or not line.startswith(prefix):
                     raise InputError(f"Cannot replay source row {variant.source_row} for {name}.")
+                line = output_line(line, config.contigs)
                 out.write(line if line.endswith(b"\n") else line + b"\n")
                 previous = variant.source_row
     return path

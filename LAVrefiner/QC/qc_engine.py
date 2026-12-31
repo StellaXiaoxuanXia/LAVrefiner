@@ -1,6 +1,7 @@
 import os
 import struct
 import pysam
+from ..contigs import alias_index, register_name
 import time
 from pathlib import Path
 from ..utils.logging_utils import get_logger
@@ -41,6 +42,7 @@ def run_qc(vcf_path: str,
 
     vcf_in = pysam.VariantFile(vcf_path, "r")
     header = vcf_in.header
+    aliases = alias_index(header.contigs, "QC VCF") if tr_index else {}
 
     # htslib decodes VCF Float as float32. Compare at the same precision.
     cutoff = tr_div_threshold
@@ -87,6 +89,8 @@ def run_qc(vcf_path: str,
     start_time = time.time()
 
     for record in vcf_in:
+        if tr_index:
+            register_name(aliases, record.chrom, "QC VCF")
         stats["Total"] += 1
 
         if exclude_homopoly:

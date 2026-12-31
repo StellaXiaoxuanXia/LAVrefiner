@@ -9,6 +9,8 @@ Changes since [v0.3.1](https://github.com/StellaXiaoxuanXia/LAVrefiner/tree/v0.3
 - Updated overlap detection and variant grouping to include the deletion anchor.
 - Improved reconstruction of continuous deletions across insertion breakpoints.
 - Added reference sequence and coordinate checks when a FASTA is supplied.
+- Support chromosome aliases and scaffold names. See [input conventions](README.md#input).
+- Added long-insertion notices and optional whole-group exclusion.
 
 ### Tandem repeat handling
 
@@ -18,6 +20,8 @@ Changes since [v0.3.1](https://github.com/StellaXiaoxuanXia/LAVrefiner/tree/v0.3
 - `dosage` requires explicit REF and ALT sequences. If an earlier run included symbolic alleles, recompute copy numbers using sequence-resolved variants.
 
 ### Genotype projection
+
+- Added optional input phase checks and warnings for absent GT fields. Dosage requires sample columns.
 
 - Preserve phase when contributing genotypes have a common phase orientation.
 - Mark same-haplotype conflicts as missing and cap other complete diploid dosages above two. The T matrix reports the final VCF dosage. See [genotype warnings](docs/warnings.md) for examples and instructions for tracing source records.

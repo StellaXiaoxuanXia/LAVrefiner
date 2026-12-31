@@ -4,6 +4,8 @@ import pickle
 import tempfile
 import gzip
 import hashlib
+from ..contigs import register_contig_header, register_name, strip_chr
+from ..exceptions import InputError
 from collections import defaultdict
 
 try:
@@ -29,7 +31,7 @@ class VcfIndexManager:
 
     def __init__(self, vcf_path, *, database_id=None):
         self.vcf_path = os.fspath(vcf_path)
-        self.index_path = self.vcf_path + ".memory_index.v3.pkl"
+        self.index_path = self.vcf_path + ".memory_index.v4.pkl"
         self.BIN_SIZE = 10000
         self.source = self.source_key(self.vcf_path)
         self.identity = database_id if database_id is not None else self.database_id(self.vcf_path)
@@ -47,19 +49,21 @@ class VcfIndexManager:
         print(f"[TR-Align] Building in-memory index for {self.vcf_path}...")
         print("           (This may take 1-2 mins for the first time, but will speed up alignment significantly)")
         
+        aliases = {}
         count = 0
         self.tr_data = defaultdict(_nested_dict_factory)
         
         try:
             with self._smart_open(self.vcf_path) as f:
                 for line in f:
-                    if line.startswith("#"): continue
+                    if line.startswith("#"):
+                        register_contig_header(line, aliases, "TR database")
+                        continue
                     
                     parts = line.strip().split("\t")
                     if len(parts) < 8: continue
                     
-                    chrom = parts[0]
-                    if chrom.startswith("chr"): chrom = chrom[3:]
+                    chrom = register_name(aliases, parts[0], "TR database")
                     
                     try:
                         start = int(parts[1])
@@ -92,6 +96,8 @@ class VcfIndexManager:
                         
             print(f"\n[TR-Align] Index built. {count} records loaded into memory.")
             
+        except InputError:
+            raise
         except Exception as e:
             import traceback
             traceback.print_exc()
@@ -138,7 +144,7 @@ class VcfIndexManager:
 
     def overlapping_loci(self, chrom, start, end):
         """Distinct loci intersecting the closed interval, in coordinate order."""
-        chrom_key = chrom[3:] if chrom.startswith("chr") else chrom
+        chrom_key = strip_chr(chrom)
         bins = self.tr_data.get(chrom_key) or self.tr_data.get(chrom, {})
         loci = {}
         for b in range(start // self.BIN_SIZE, end // self.BIN_SIZE + 1):
@@ -150,10 +156,7 @@ class VcfIndexManager:
         return [(left, right, motifs) for (left, right), motifs in sorted(loci.items())]
 
     def search_region(self, chrom, start, end):
-        if chrom.startswith("chr"):
-            chrom_key = chrom[3:]
-        else:
-            chrom_key = chrom
+        chrom_key = strip_chr(chrom)
 
         start_bin = start // self.BIN_SIZE
         end_bin = end // self.BIN_SIZE
