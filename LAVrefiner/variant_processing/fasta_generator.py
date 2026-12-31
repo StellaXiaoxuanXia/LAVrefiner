@@ -71,7 +71,7 @@ def adjust_variants_for_insertions(
                 ins += max_ins_length - 1
             else:
                 # Current insertion pos
-                alt = list(variant.alt[0][1:])
+                alt = list(variant.alt[0][1:].upper())
                 # Calculate needed blanks (0 if this is the longest insertion)
                 blanks = list("-" * (max_ins_length - len(variant.alt[0])))
                 

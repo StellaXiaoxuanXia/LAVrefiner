@@ -13,6 +13,7 @@ from tqdm import tqdm
 
 # === Project modules ===
 from ..utils.logging_utils import get_logger
+from .projection import unphased_dosage
 
 
 logger = get_logger(__name__)
@@ -63,7 +64,7 @@ def process_vcf_to_x_matrix(vcf_dir: str, output_dir: str, writedown: bool = Fal
                     if   (a, b) == (0, 0): gt_row.append(0)
                     elif (a, b) in ((0, 1), (1, 0)): gt_row.append(1)
                     elif (a, b) == (1, 1): gt_row.append(2)
-                    else: gt_row.append(-1)
+                    else: gt_row.append(-999)
             gt_data.append(gt_row)
             pbar.update(1)
     vcf_file.close()
@@ -129,7 +130,7 @@ def process_vcf_to_x_matrix(vcf_dir: str, output_dir: str, writedown: bool = Fal
             else:
                 # New logic: compute T in memory
                 d_data = df_d_full.iloc[:, 1:].to_numpy(dtype=np.int64, copy=False)  # (rows, m)
-                t_mat  = d_data.T.dot(gt_np)                                        # (m, n_samples)
+                t_mat  = unphased_dosage(d_data, gt_np)                                        # (m, n_samples)
 
                 enc = np.full(t_mat.shape, "./.", dtype=object)
                 enc[t_mat == 0] = "0/0"

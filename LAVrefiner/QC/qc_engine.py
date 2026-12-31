@@ -1,4 +1,5 @@
 import os
+import struct
 import pysam
 import time
 from pathlib import Path
@@ -40,6 +41,12 @@ def run_qc(vcf_path: str,
 
     vcf_in = pysam.VariantFile(vcf_path, "r")
     header = vcf_in.header
+
+    # htslib decodes VCF Float as float32. Compare at the same precision.
+    cutoff = tr_div_threshold
+    if cutoff is not None and "TR_DIV" in header.info:
+        if header.info["TR_DIV"].type == "Float":
+            cutoff = struct.unpack("f", struct.pack("f", cutoff))[0]
 
     required_info = [
         ("TR_TYPE", 1, "String", "TR Type: STR (<=6bp) or VNTR (>6bp)"),
@@ -99,7 +106,16 @@ def run_qc(vcf_path: str,
             var_start = record.pos
             var_end = record.pos + len(record.ref) - 1
             
-            if var_start == var_end: var_end += 1
+            alt = record.alts[0] if record.alts and len(record.alts) == 1 else None
+            if len(record.ref) == 1:
+                # Only an insertion spans the gap after POS. A SNP occupies POS alone.
+                if alt and (alt.upper() == "<INS>" or
+                            (len(alt) > 1 and alt.isalpha() and alt[0].upper() == record.ref.upper())):
+                    var_end += 1
+            elif alt and len(alt) == 1 and record.ref[0].upper() == alt.upper():
+                # An anchored deletion retains the base at POS. Do not extend
+                # the end of a one-base deletion as if it were an insertion.
+                var_start += 1
 
             match = tr_index.search_region(record.chrom, var_start, var_end)
             
@@ -120,8 +136,8 @@ def run_qc(vcf_path: str,
 
         # --- Filter 1: TR_DIV (Divergence Score) ---
         if tr_div_threshold is not None:
-            div = record.info.get("TR_DIV")
-            if div is not None and div >= tr_div_threshold:
+            div = record.info.get("TR_DIV") if "TR_DIV" in header.info else None
+            if div is not None and div >= cutoff:
                 stats["Filtered_TR_DIV"] += 1
                 continue
 
@@ -187,7 +203,7 @@ def run_qc(vcf_path: str,
     logger.info(f"{'Passed QC':<30} {stats['Passed']:<10} {_pct(stats['Passed']):<10}")
     logger.info("-" * 60)
     
-    if tr_div_threshold: 
+    if tr_div_threshold is not None:
         logger.info(f"{'Filtered (High TR_DIV)':<30} {stats['Filtered_TR_DIV']:<10} {_pct(stats['Filtered_TR_DIV']):<10}")
     if exclude_homopoly:
         logger.info(f"{'Filtered (Homopoly)':<30} {stats['Filtered_Homopoly']:<10} {_pct(stats['Filtered_Homopoly']):<10}")

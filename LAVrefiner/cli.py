@@ -1,7 +1,12 @@
 import os
+import multiprocessing as mp
+import tempfile
+from contextlib import contextmanager
+from dataclasses import replace
+import json
+from . import __version__
 import time
 import click
-import shutil
 import logging
 import datetime
 from pathlib import Path
@@ -11,6 +16,7 @@ from .genotype.genotype_mapper import *
 from .genotype.matrix_generator import *
 from .rLAV.rLAV_generator import rLAV_generator
 from .alignment.alignment import run_alignments
+from .exceptions import AlignmentError
 from .utils.file_utils import check_vcf_vs_fasta
 from .variant_processing.fasta_generator import generate_fasta_sequences
 from .variant_processing.vcf_parser import process_variants, filter_vcf, make_oLAV, count_overlapping_variants
@@ -57,24 +63,17 @@ def common_options(require_ref: bool = True):
     return decorator
 
 
-def check_tools(*tools):
-    """
-    Check if required tools are available in the user's PATH.
-    Raise an error if any tool is missing.
-    """
-    missing_tools = [tool for tool in tools if shutil.which(tool) is None]
-    if missing_tools:
-        raise RuntimeError(
-            f"The following tools are missing from your environment: {', '.join(missing_tools)}. "
-            f"Please ensure they are installed and accessible from your PATH."
-        )
+mafft_option = click.option(
+    "--mafft", metavar="PATH",
+    help="Override bundled MAFFT 7.526 with an executable path or command name.",
+)
 
 
 @click.group()
-@click.version_option("0.3.1", prog_name="LAVrefiner", message="""
+@click.version_option(__version__, prog_name="LAVrefiner", message="""
 -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --
 LAVrefiner - A Python tool for generating refined Length-Altering Variants (rLAVs)  
-Version 0.3.1 - Contact: fenglostmet@tju.edu.cn
+Version %(version)s - Contact: fenglostmet@tju.edu.cn
 -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- -- --
 """)
 def cli():
@@ -194,7 +193,6 @@ def stats(vcf: str, out: str, threads: int, write_matrix: bool, tr_vcf):
             duration=runtime,
             stats=stats_dict,
         )
-        log_all_warnings_and_errors()
 
     except Exception as e:
         logger.error(f"Error in stats: {str(e)}")
@@ -202,11 +200,40 @@ def stats(vcf: str, out: str, threads: int, write_matrix: bool, tr_vcf):
         raise click.Abort()
 
 
+def _cache_tr_metadata(out, results):
+    metadata = {}
+    for res in results or []:
+        if res:
+            fields = {"TR_DIV": res.tr_div, "TR_TYPE": res.tr_type, "RL": res.rl}
+            entry = {k: v for k, v in fields.items() if v is not None}
+            if entry:
+                metadata[res.group_id] = entry
+    with (Path(out) / "tr_metadata.json").open("w") as handle:
+        json.dump(metadata, handle)
+    return metadata
+
+
+def _project_groups(out, groups, write_matrix, *, staging=None):
+    if not write_matrix and staging is None:
+        click.echo("Generating rLAV.vcf in streamed mode...")
+    path = Path(out) / "rLAV.vcf"
+    count, _ = build_rlav_vcf_streamed_nobuf(
+        out, Path(out) / "matrix_results", Path(out) / "rLAV_meta.csv", path,
+        groups=groups, write_matrix=write_matrix, staging=staging)
+    if not groups:
+        logger.info("No overlapping groups found. No matrices were written.")
+    elif write_matrix and staging is None:
+        click.echo("D, X, and T matrices successfully generated.")
+    logger.info(f"rLAV count: {count:,}")
+    logger.info(f"{path} successfully generated!")
+    return count
+
+
 @cli.command("align")
 @common_options(require_ref=True)
-def align_time(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_vcf: str = None):
+@mafft_option
+def align_time(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_vcf: str = None, mafft: str = None):
     """Do alignment of overlapping LAVs"""
-    import json
     setup_logging(Path(out) / "align.log")
     start_time = time.time()
     
@@ -233,31 +260,15 @@ def align_time(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, t
     if tr_vcf:
         logger.info(f"TR Mode Enabled within Alignment Engine. Using DB: {tr_vcf}")
         
-    alignments_config = Config(grouped_variants_file=fasta_path, ref_fasta=ref, output_dir=out, threads=threads)
+    alignments_config = Config(grouped_variants_file=fasta_path, ref_fasta=ref, output_dir=out, threads=threads, mafft=mafft)
     
-    alignment_results = run_alignments(alignments_config, fasta_path, has_insertion_dict, poly_ins_list, tr_vcf=tr_vcf)
+    try:
+        alignment_results = run_alignments(alignments_config, fasta_path, has_insertion_dict, poly_ins_list, tr_vcf=tr_vcf)
+    except AlignmentError as exc:
+        logger.error("Alignment failed: %s", exc)
+        raise click.Abort() from exc
     
-    tr_metadata = {}
-    if alignment_results:
-        for res in alignment_results:
-            if res:
-                entry = {}
-                if res.tr_div is not None:
-                    entry["TR_DIV"] = res.tr_div
-                if res.tr_type is not None:
-                    entry["TR_TYPE"] = res.tr_type
-                if res.rl is not None:
-                    entry["RL"] = res.rl
-                
-                if entry:
-                    tr_metadata[res.group_id] = entry
-                    
-    if tr_metadata:
-        metadata_path = Path(out) / "tr_metadata.json"
-        with open(metadata_path, 'w') as f:
-            json.dump(tr_metadata, f)
-        logger.info(f"TR metadata cached to {metadata_path}")
-    
+    _cache_tr_metadata(out, alignment_results)
     logger.info("Alignments completed. Results saved in 'alignment_results' directory.")    
     end_time = time.time()
     total_time = end_time - start_time
@@ -266,16 +277,25 @@ def align_time(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, t
     log_step(f"Total runtime: {int(hours)}:{int(minutes):02d}:{int(seconds):02d}")
 
 
+def _read_groups(vcf, ref, out, threads, tr_vcf):
+    """Check contigs during grouping, including records that pass through."""
+    try:
+        config = Config(vcf_file=vcf, ref_fasta=ref, output_dir=out, threads=threads, tr_vcf=tr_vcf)
+    except FileNotFoundError:
+        # Config checks paths before any records are read.
+        if ref:
+            check_vcf_vs_fasta(vcf, ref)
+        raise
+    return config, process_variants(config, validate_reference=bool(ref))
+
+
 @cli.command("process-vcf")
 @common_options(require_ref=False)
-@click.option('--ref', default=None, help='Reference FASTA file (optional, only used to check VCF vs FASTA compatibility)')
+@click.option('--ref', default=None, help='Reference FASTA file (optional, also used to resolve symbolic alleles)')
 def process_vcf(vcf: str, out: str, threads: int, write_matrix: bool, tr_vcf: str = None, ref: str = None):
     """Process overlapping variants, group them, and generate nLAVs, oLAVs. 
-    This step produces 'variants_pre_aligned.fasta', 'oLAV.vcf' and 'nLAV.vcf'."""
+    This step produces oLAV.vcf and nLAV.vcf."""
     setup_logging(Path(out) / "process_vcf.log")
-    
-    if ref:
-        check_vcf_vs_fasta(vcf, ref)
         
     try:
         logger.info(f"{'Command:':<5}{get_clean_command()}")
@@ -284,10 +304,9 @@ def process_vcf(vcf: str, out: str, threads: int, write_matrix: bool, tr_vcf: st
         log_thread_info(threads)
 
         log_step("Processing VCF")
-        config = Config(vcf_file=vcf, ref_fasta=None, output_dir=out, threads=threads, tr_vcf=tr_vcf)
-        grouped_variants_list, single_lav_count, \
-        multi_bp, percentage_lav_overlapped, \
-        single_group, inv_count, variant_count, snp_groups = process_variants(config)
+        config, result = _read_groups(vcf, ref, out, threads, tr_vcf)
+        (grouped_variants_list, single_lav_count, multi_bp, percentage_lav_overlapped,
+         single_group, inv_count, variant_count, snp_groups) = result
 
         est_time = multi_bp / 3000
         hours, remainder = divmod(est_time, 3600)  
@@ -319,21 +338,169 @@ def process_vcf(vcf: str, out: str, threads: int, write_matrix: bool, tr_vcf: st
             start=start_time,
             duration=runtime,
             stats=stats)
-        log_all_warnings_and_errors()
 
+    except click.Abort:
+        raise
     except Exception as e:
-        logger.info(f"Error in process-vcf: {str(e)}", err=True)
         logging.error(f"Error in process-vcf: {str(e)}")
         raise click.Abort()
 
 
+def _component_workers(threads, total_groups):
+    # A small batch of per-group scans costs more to schedule on many threads.
+    # Keep the original queue, group order and numeric code in both cases.
+    return 1 if total_groups <= 32 else threads
+
+
+def _replay_worker(sender, config, single, snps, groups):
+    """Signal only after oLAV has closed. Preserve the original error priority."""
+    with sender:
+        overlap_error = None
+        try:
+            make_oLAV(config, groups)
+        except Exception as exc:
+            overlap_error = exc
+        sender.send(overlap_error is None)
+        try:
+            filter_vcf(config, single, snps)
+        except Exception as exc:
+            sender.send(exc)
+        else:
+            sender.send(overlap_error)
+
+
+class _ReplayBudget:
+    """Reserve one CPU for replay until the writer exits."""
+    def __init__(self, threads, worker=None, reader=None, staging=None):
+        self.threads = threads
+        self.worker = worker
+        self.reader = reader
+        self.staging = staging
+        self.ready = None
+
+    def __call__(self):
+        return self.threads - int(self.worker is not None and self.worker.is_alive())
+
+    def wait_for_overlap(self):
+        if self.ready is None:
+            try:
+                self.ready = self.reader.recv()
+            except EOFError:
+                self.ready = False
+        return self.ready
+
+    def finish(self):
+        # Drain both messages before join, even if the foreground failed.
+        self.wait_for_overlap()
+        try:
+            error = self.reader.recv()
+        except EOFError:
+            raise RuntimeError("VCF replay stopped without returning a result") from None
+        finally:
+            self.worker.join()
+            code = self.worker.exitcode
+            self.worker.close()
+        if code:
+            raise RuntimeError(f"VCF replay exited with status {code}") from None
+        if error is not None:
+            raise error from None
+        if not self.ready:
+            raise RuntimeError("VCF replay did not complete oLAV")
+
+
+@contextmanager
+def _defer_projection_log(staging):
+    """Keep even a long stream of speculative diagnostics off the final logs."""
+    sources = (logger, get_logger(build_rlav_vcf_streamed_nobuf.__module__))
+    with (staging / "projection.jsonl").open("w", encoding="utf-8") as pending:
+        def defer(record):
+            entry = (record.name, record.levelno, record.getMessage(),
+                     getattr(record, "detail_only", False))
+            pending.write(json.dumps(entry) + "\n")
+            return False
+
+        for source in sources:
+            source.addFilter(defer)
+        try:
+            yield
+        finally:
+            for source in sources:
+                source.removeFilter(defer)
+
+
+def _commit_projection(staging, out):
+    matrices = out / "matrix_results"
+    for item in staging.glob("Group_*_matrix.csv"):
+        item.replace(matrices / item.name)
+    (staging / "rLAV.vcf").replace(out / "rLAV.vcf")
+
+
+def _emit_projection_log(staging, *, warnings_only=False):
+    with (staging / "projection.jsonl").open(encoding="utf-8") as pending:
+        for line in pending:
+            name, level, message, detail = json.loads(line)
+            if not warnings_only or level >= logging.WARNING:
+                get_logger(name).log(level, message, extra={"detail_only": detail})
+
+
+@contextmanager
+def _replay(config, single, snps, groups):
+    """Overlap the two independent computations after global grouping."""
+    threads = config.threads
+    first = "Processing non-overlapping LAVs (nLAVs) and generating nLAV.vcf..."
+    second = "Processing overlapping LAVs (oLAVs) and generating oLAV.vcf..."
+    click.echo(first)
+    out = Path(config.output_dir)
+    # Never replace an existing output or follow aliases through staging.
+    if (threads <= 1 or not groups or any(os.path.lexists(out / name) for name in
+            ("nLAV.vcf", "oLAV.vcf", "SNP.vcf", "rLAV.vcf", "matrix_results"))):
+        filter_vcf(config, single, snps)
+        click.echo(second)
+        make_oLAV(config, groups)
+        yield _ReplayBudget(threads)
+        return
+
+    ctx = mp.get_context("spawn")
+    with tempfile.TemporaryDirectory(prefix=".replay-", dir=out) as tmp:
+        staging = Path(tmp)
+        reader, sender = ctx.Pipe(duplex=False)
+        worker = ctx.Process(target=_replay_worker, args=(
+            sender, replace(config, output_dir=tmp), single, snps, groups))
+        budget = _ReplayBudget(threads, worker, reader, staging)
+        with reader:
+            with sender:
+                worker.start()
+            finished = False
+            try:
+                click.echo(second)
+                yield budget
+                finished = True
+            finally:
+                budget.finish()
+                for name in ("nLAV", "SNP", "oLAV"):
+                    if name == "SNP" and not snps:
+                        continue
+                    filename = name + ".vcf"
+                    (staging / filename).replace(out / filename)
+                logger.info("Non-overlapping LAVs(nLAVs) saved at %s", out / "nLAV.vcf")
+                if snps:
+                    logger.info("SNP VCF file saved at %s", out / "SNP.vcf")
+                logger.info("Overlapping LAVs(oLAVs) saved at %s", out / "oLAV.vcf")
+                if (staging / "projection.jsonl").exists():
+                    log_step("Step 4 Genotype Mapping and VCF Generation")
+                    # After successful replay, retain any projection diagnostics
+                    # even on failure. Never announce unfinished products.
+                    if finished:
+                        _commit_projection(staging, out)
+                    _emit_projection_log(staging, warnings_only=not finished)
+
+
 @cli.command("run-all")
 @common_options(require_ref=True)
-def run_all(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_vcf: str = None):
+@mafft_option
+def run_all(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_vcf: str = None, mafft: str = None):
     """Execute the complete variant processing pipeline."""
     setup_logging(Path(out) / "run-all.log")
-    check_tools("mafft")
-    check_vcf_vs_fasta(vcf, ref)
     writedown = write_matrix
 
     try:
@@ -343,11 +510,9 @@ def run_all(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_v
         log_thread_info(threads)
 
         log_step("Step 1 Processing VCF")
-        config = Config(vcf_file=vcf, ref_fasta=ref, output_dir=out, threads=threads, tr_vcf=tr_vcf)
-        
-        grouped_variants_list, single_lav_count, \
-        multi_bp, percentage_lav_overlapped, \
-        single_group, inv_count, variant_count, snp_groups = process_variants(config)
+        config, result = _read_groups(vcf, ref, out, threads, tr_vcf)
+        (grouped_variants_list, single_lav_count, multi_bp, percentage_lav_overlapped,
+         single_group, inv_count, variant_count, snp_groups) = result
 
         total_groups = len(grouped_variants_list)
 
@@ -357,81 +522,47 @@ def run_all(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_v
         click.echo(f"Estimated runtime: {int(hours)}:{int(minutes):02d}:00")
         click.echo(click.style("Note: Actual runtime depends on CPU performance.", fg="yellow"))
 
-        click.echo("Processing non-overlapping LAVs (nLAVs) and generating nLAV.vcf...")
-        nLAV_name = filter_vcf(config, single_group, snp_groups)
+        with _replay(config, single_group, snp_groups, grouped_variants_list) as budget:
+            grouped_variants_dict = {}
+            for group in grouped_variants_list:
+                grouped_variants_dict.setdefault(group.chrom, []).append(group)
 
-        click.echo("Processing overlapping LAVs (oLAVs) and generating oLAV.vcf...")
-        make_oLAV(config, grouped_variants_list) 
-        
-        grouped_variants_dict = {}
-        for group in grouped_variants_list:
-            grouped_variants_dict.setdefault(group.chrom, []).append(group)
-        
-        logger.info(f"Overlapping variants grouped: {total_groups:,} groups")
+            logger.info(f"Overlapping variants grouped: {total_groups:,} groups")
 
-        has_insertion_dict = {}
-        poly_ins_list = []
+            log_step("Step 1b Generating FASTA")
+            fasta_path, has_insertion_dict, poly_ins_list = generate_fasta_sequences(
+                replace(config, threads=budget()), grouped_variants_dict, total_groups)
+            logger.info(f"FASTA file created: {fasta_path}")
 
-        log_step("Step 1b Generating FASTA")
-        fasta_path, has_insertion_dict, poly_ins_list = generate_fasta_sequences(config, grouped_variants_dict, total_groups)
-        logger.info(f"FASTA file created: {fasta_path}")
+            log_step("Step 2 Running Alignments (Hybrid Mode)")
+            if tr_vcf:
+                logger.info(f"TR Mode Enabled within Alignment Engine. Using DB: {tr_vcf}")
 
-        log_step("Step 2 Running Alignments (Hybrid Mode)")
-        if tr_vcf:
-            logger.info(f"TR Mode Enabled within Alignment Engine. Using DB: {tr_vcf}")
-        
-        alignments_config = Config(grouped_variants_file=fasta_path, ref_fasta=ref, output_dir=out, threads=threads)
-        alignment_results = run_alignments(alignments_config, fasta_path, has_insertion_dict, poly_ins_list, tr_vcf=tr_vcf)
-        
-        tr_metadata = {}
-        if alignment_results:
-            for res in alignment_results:
-                if res:
-                    entry = {}
-                    if res.tr_div is not None:
-                        entry["TR_DIV"] = res.tr_div
-                    if res.tr_type is not None:
-                        entry["TR_TYPE"] = res.tr_type
-                    if res.rl is not None:
-                        entry["RL"] = res.rl
-                    
-                    if entry:
-                        tr_metadata[res.group_id] = entry
-        
-        logger.info("Alignments completed.")
+            alignments_config = Config(grouped_variants_file=fasta_path, ref_fasta=ref, output_dir=out, threads=budget(), mafft=mafft)
+            alignment_results = run_alignments(alignments_config, fasta_path, has_insertion_dict, poly_ins_list, tr_vcf=tr_vcf)
 
-        log_step("Step 3 Generating rLAVs")
-        matrix_dir = Path(out) / "matrix_results"
-        
-        rLAV_generator(out, has_insertion_dict, threads, tr_metadata=tr_metadata)
-        logger.info("rLAV matrix generation completed.")
+            tr_metadata = _cache_tr_metadata(out, alignment_results)
+            logger.info("Alignments completed.")
 
-        log_step("Step 4 Genotype Mapping and VCF Generation")
-        
-        rLAV_meta_csv = os.path.join(out, "rLAV_meta.csv")
-        rLAV_vcf = os.path.join(out, "rLAV.vcf")
+            log_step("Step 3 Generating rLAVs")
 
-        if writedown:
-            sample_names, _ = process_vcf_to_x_matrix(out, matrix_dir, writedown=True)
-            compute_t_matrix(matrix_dir)
+            workers = _component_workers(budget(), total_groups)
+            rLAV_generator(out, has_insertion_dict, workers, tr_metadata=tr_metadata)
+            if total_groups:
+                logger.info("rLAV matrix generation completed.")
+
+            if budget.staging is not None and budget.wait_for_overlap():
+                if not writedown:
+                    click.echo("Generating rLAV.vcf in streamed mode...")
+                with _defer_projection_log(budget.staging):
+                    rLAV_count = _project_groups(out, grouped_variants_list, writedown,
+                                                staging=budget.staging)
+
+        if budget.staging is None:
+            log_step("Step 4 Genotype Mapping and VCF Generation")
+            rLAV_count = _project_groups(out, grouped_variants_list, writedown)
+        elif writedown:
             click.echo("D, X, and T matrices successfully generated.")
-            rLAV_count, sample_names2, gt_buffer = load_encoded_gt_from_matrix_dir(out)
-            logging.info(f"rLAV count: {rLAV_count:,}")
-            vcf_generate_from_gt(rLAV_meta_csv, rLAV_vcf, sample_names2, gt_buffer,
-                                 source_vcf=os.path.join(out, "oLAV.vcf"))
-        else:
-            click.echo("Generating rLAV.vcf in streamed mode...")
-            rLAV_count, sample_names = build_rlav_vcf_streamed_nobuf(
-                vcf_dir=out,
-                output_dir=matrix_dir,
-                meta_csv_file=rLAV_meta_csv,
-                output_vcf_file=rLAV_vcf,
-                strict_meta_group_check=True,
-                SAMPLE_CHUNK=4096 
-            )
-            logging.info(f"rLAV count: {rLAV_count:,}")
-
-        logging.info(f"{rLAV_vcf} successfully generated!")
         click.echo("Pipeline execution completed!")
 
         stats = {
@@ -453,8 +584,9 @@ def run_all(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_v
             start=start_time,
             duration=runtime,
             stats=stats)
-        log_all_warnings_and_errors()
 
+    except click.Abort:
+        raise
     except Exception as e:
         logger.error(f"Critical error in run-all: {str(e)}", exc_info=True)
         raise click.Abort()
@@ -465,7 +597,6 @@ def run_all(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_v
 def make_rLAV(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr_vcf: str = None):
     '''If you already have alignment results and oLAV.vcf, you can make rLAVs by this tag. 
     Ensure the output path remains unchanged.'''
-    import json
     writedown = write_matrix
     setup_logging(Path(out) / "make-rlav.log")
     start_time = time.time()
@@ -487,8 +618,6 @@ def make_rLAV(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr
 
     fasta_path, has_insertion_dict, poly_ins_list = generate_fasta_sequences(config, grouped_variants_dict, total_groups)
 
-    matrix_dir = Path(out) / "matrix_results"
-    sample_names = sample_name_contract(vcf)
     
     tr_metadata = None
     metadata_path = Path(out) / "tr_metadata.json"
@@ -501,30 +630,7 @@ def make_rLAV(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr
     
     rLAV_generator(out, has_insertion_dict, threads, tr_metadata=tr_metadata)
 
-    rLAV_meta_csv = os.path.join(out, "rLAV_meta.csv")
-    rLAV_vcf = os.path.join(out, "rLAV.vcf")
-
-    if writedown:
-        sample_names, _ = process_vcf_to_x_matrix(out, matrix_dir, writedown=True)
-        compute_t_matrix(matrix_dir)
-        click.echo("D, X, and T matrices successfully generated in 'matrix_results' directory.")
-        rLAV_count, sample_names2, gt_buffer = load_encoded_gt_from_matrix_dir(out)
-        logging.info(f"rLAV count: {rLAV_count:,}")
-        vcf_generate_from_gt(rLAV_meta_csv, rLAV_vcf, sample_names2, gt_buffer,
-                             source_vcf=os.path.join(out, "oLAV.vcf"))
-    else:
-        click.echo("Generating rLAV.vcf in streamed mode (no X/T)...")
-        rLAV_count, sample_names = build_rlav_vcf_streamed_nobuf(
-            vcf_dir=out,
-            output_dir=matrix_dir,
-            meta_csv_file=rLAV_meta_csv,
-            output_vcf_file=rLAV_vcf,
-            strict_meta_group_check=True,
-            SAMPLE_CHUNK=4096
-        )
-        logging.info(f"rLAV count: {rLAV_count:,}")
-
-    logger.info(f"{rLAV_vcf} successfully generated!")
+    rLAV_count = _project_groups(out, grouped_variants_list, writedown)
     click.echo("Pipeline execution completed!")
     click.echo("All steps completed successfully!")
 
@@ -547,7 +653,6 @@ def make_rLAV(vcf: str, ref: str, out: str, threads: int, write_matrix: bool, tr
         start=start_time,
         duration=runtime,
         stats=stats)
-    log_all_warnings_and_errors()
 
 
 
@@ -603,9 +708,10 @@ def qc_command(vcf, out, prefix, tr_div, exclude, extract, min_rl, max_rl, tr_vc
 def dosage_command(vcf, tr_vcf, out, prefix, threads):
     """
     Calculate motif dosage and copy number variations for TR loci.
-    Outputs exact TSV matrices and bi-allelic VCFs suitable for GWAS/eQTL.
+    Write two exact TSV tables. Single-nucleotide substitutions are skipped.
     """
-    setup_logging(Path(out) / f"{prefix}_dosage.log")
+    log_path = Path(out) / f"{prefix}_dosage.log"
+    setup_logging(log_path)
     
     try:
         logger.info(f"{'Command:':<5}{get_clean_command()}")
@@ -613,12 +719,13 @@ def dosage_command(vcf, tr_vcf, out, prefix, threads):
         
         log_step("Calculating TR Motif Dosage & Copy Number")
         
-        output_paths = run_dosage(
+        run_dosage(
             vcf_path=vcf,
             tr_db_path=tr_vcf,
             out_dir=out,
             prefix=prefix,
-            threads=threads  
+            threads=threads,
+            log_path=log_path,
         )
         
         end_time = time.time()

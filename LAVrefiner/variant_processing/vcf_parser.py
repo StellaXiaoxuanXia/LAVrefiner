@@ -2,8 +2,10 @@ import os
 import pysam
 import click
 from tqdm import tqdm
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from ..exceptions import InputError
+from .parallel_vcf import parallel_records
+from ..utils.file_utils import abort_vcf_read, check_chromosomes
 from typing import Dict, List, Tuple
 from ..utils.logging_utils import get_logger, log_tqdm_summary
 
@@ -18,6 +20,11 @@ class Variant:
     end: int
     ref: str
     alt: List[str]
+    # 1-based record number excluding headers, plus its byte/BGZF virtual offset.
+    # Alleles can be identical between rows or expanded from a symbolic ALT.
+    source_row: int = field(default=0, compare=False, repr=False)
+    _offset: int = field(default=0, compare=False, repr=False)
+
 
 class VariantGroup:
     def __init__(self, chrom: str):
@@ -32,18 +39,28 @@ class VariantGroup:
         self.variants.append(variant)
         self.start = min(self.start, variant.start)
         self.end = max(self.end, variant.end)
-        v_m_start = variant.start if variant.start == variant.end else variant.start + 1
-        v_m_end = variant.end
-        
-        self.m_start = min(self.m_start, v_m_start)
-        self.m_end = max(self.m_end, v_m_end)  
-              
+        self.m_start = self.start
+        self.m_end = self.end
+
     def overlaps(self, variant: Variant) -> bool:
-        v_m_start = variant.start if variant.start == variant.end else variant.start + 1
-        v_m_end = variant.end
-        
-        return (v_m_start <= self.m_end and 
-                v_m_end >= self.m_start)
+        # Paper grouping includes the anchor: DEL [POS, END], INS [POS, POS].
+        # The deleted bases [POS+1, END] are used separately for TR annotation.
+        return (self.chrom == variant.chrom and
+                variant.start <= self.end and variant.end >= self.start)
+
+
+def _source_records(vcf, chromosomes=None):
+    try:
+        offset = vcf.tell()
+        for row, record in enumerate(vcf, 1):
+            if chromosomes is not None:
+                chromosomes.add(record.chrom)
+            yield row, offset, record
+            offset = vcf.tell()
+    except Exception as error:
+        if chromosomes is not None:
+            abort_vcf_read(error)
+        raise
 
 
 def parse_chrom(chrom: str) -> int:
@@ -67,7 +84,7 @@ def count_overlapping_variants(groups) -> int:
     return sum(len(group.variants) for group in groups)
 
 
-def process_variants(config) -> List[VariantGroup]:
+def process_variants(config, *, validate_reference=False) -> List[VariantGroup]:
     """
     Process a VCF file, sorting all variants by chromosome order 
     (using parse_chrom) and by their start coordinate, and then grouping 
@@ -76,8 +93,20 @@ def process_variants(config) -> List[VariantGroup]:
     try:
         vcf = pysam.VariantFile(config.vcf_file)
     except Exception as e:
+        if validate_reference:
+            abort_vcf_read(e)
         raise InputError(f"Failed to open VCF file: {str(e)}")
         
+    # Keep one full HTSlib parse, including validation of sample columns.
+    # Contigs in the header alone do not describe which records are present.
+    chromosomes = set() if validate_reference else None
+    sites = parallel_records(config.vcf_file, vcf, config.threads) if config.threads > 1 else None
+    if sites is None:
+        records = _source_records(vcf, chromosomes)
+    else:
+        if chromosomes is not None:
+            chromosomes.update(site.chrom for _, site in sites)
+        records = ((i, offset, site) for i, (offset, site) in enumerate(sites, 1))
     all_variants = []
     single_group = [] 
     inv_group = [] 
@@ -91,13 +120,27 @@ def process_variants(config) -> List[VariantGroup]:
     def is_simple_base(seq: str) -> bool:
         return set(seq.upper()) <= base
 
+    reference = None
     with tqdm(desc="Reading variants",unit='variants') as pbar:
         try:
+            if config.ref_fasta:
+                reference = pysam.FastaFile(config.ref_fasta)
             var_bp_all = 0
             var_bp_max = 0
-            for record in vcf.fetch():
+            for source_row, offset, record in records:
+                chrom, pos = record.chrom, record.pos
+                if any(a.upper() == '<INS>' for a in record.alts):
+                    raise InputError(f"{chrom}:{pos}: symbolic <INS> requires a sequence-resolved ALT. "
+                                     "Flanking sequences cannot establish the full insertion.")
+                if reference is not None:
+                    end = pos + len(record.ref) - 1
+                    if pos < 1 or end > reference.get_reference_length(chrom):
+                        raise InputError(f"{chrom}:{pos}: REF outside FASTA bounds (row {source_row}).")
+                    if reference.fetch(chrom, pos - 1, end).upper() != record.ref.upper():
+                        raise InputError(f"{chrom}:{pos}: REF does not match FASTA (row {source_row}).")
                 if list(record.alts) == ['<INV>']:
                     inv = Variant(
+                        source_row=source_row, _offset=offset,
                         chrom=record.chrom,
                         start=record.pos,
                         end=record.pos + len(record.ref) - 1,
@@ -107,12 +150,15 @@ def process_variants(config) -> List[VariantGroup]:
                     inv_group.append(inv) 
 
                 elif list(record.alts) == ['<DEL>']:
-                    with pysam.FastaFile(config.ref_fasta) as fa:
-                        ref_seq = fa.fetch(record.chrom, record.pos - 1, record.stop).upper()
-
-                        alt_base = fa.fetch(record.chrom, record.pos - 1, record.pos).upper()
+                    if reference is None:
+                        raise InputError(f"{chrom}:{pos}: symbolic <DEL> requires --ref.")
+                    if not pos < record.stop <= reference.get_reference_length(chrom):
+                        raise InputError(f"{chrom}:{pos}: invalid <DEL> end or outside FASTA bounds.")
+                    ref_seq = reference.fetch(chrom, pos - 1, record.stop).upper()
+                    alt_base = ref_seq[0]
 
                     variant = Variant(
+                        source_row=source_row, _offset=offset,
                         chrom=record.chrom,
                         start=record.pos,
                         end=record.stop,
@@ -121,22 +167,6 @@ def process_variants(config) -> List[VariantGroup]:
                     )
 
                     var_bp = abs(len(variant.ref) - len(variant.alt[0]))
-                    var_bp_max = max(var_bp_max, var_bp)
-                    var_bp_all += var_bp
-                    all_variants.append(variant)
-
-                elif list(record.alts) == ['<INS>']:
-                    alt_left=record.info.get("LEFT_SVINSSEQ", "N")[0]
-                    alt_right=record.info.get("RIGHT_SVINSSEQ", "N")[0]
-
-                    variant = Variant(
-                        chrom=record.chrom,
-                        start=record.pos,
-                        end=record.pos,
-                        ref=record.ref,
-                        alt=[alt_left+alt_right,]
-                    )
-                    var_bp = abs(len(variant.ref)-len(variant.alt[0]))
                     var_bp_max = max(var_bp_max, var_bp)
                     var_bp_all += var_bp
                     all_variants.append(variant)
@@ -164,6 +194,7 @@ def process_variants(config) -> List[VariantGroup]:
                             var_not_align_list.append(f'chrom:{chrom}, pos:{pos}')
                         var_not_standard_count += 1
                         var_not_aligned = Variant(
+                            source_row=source_row, _offset=offset,
                             chrom=chrom,
                             start=pos,
                             end=end,
@@ -175,6 +206,7 @@ def process_variants(config) -> List[VariantGroup]:
 
                     elif ref_len == 1 and alt_len == 1: # SNP
                         snp = Variant(
+                            source_row=source_row, _offset=offset,
                             chrom=chrom,
                             start=pos,
                             end=end,
@@ -194,6 +226,7 @@ def process_variants(config) -> List[VariantGroup]:
 
                         var_not_align_count += 1
                         var_not_aligned = Variant(
+                            source_row=source_row, _offset=offset,
                             chrom=chrom,
                             start=pos,
                             end=end,
@@ -203,7 +236,7 @@ def process_variants(config) -> List[VariantGroup]:
                         var_not_aligned_group.append(var_not_aligned)
                         if_not_aligned = True
 
-                    elif ref[0] != alt[0][0]:
+                    elif ref[0].upper() != alt[0][0].upper():
                         if var_not_standard_count == 0:
                             var_not_align_list.append(f'chrom:{chrom}, pos:{pos}')
                             logger.warning(f"Detected variant where either REF or ALT is 1 bp long, but the first base differs, indicating possible complex substitution events\
@@ -212,6 +245,7 @@ def process_variants(config) -> List[VariantGroup]:
                             var_not_align_list.append(f'chrom:{chrom}, pos:{pos}')
                         var_not_standard_count += 1
                         var_not_aligned = Variant(
+                            source_row=source_row, _offset=offset,
                             chrom=chrom,
                             start=pos,
                             end=end,
@@ -224,6 +258,7 @@ def process_variants(config) -> List[VariantGroup]:
                     
                     if (if_snp == False) and (if_not_aligned == False):
                         variant = Variant(
+                            source_row=source_row, _offset=offset,
                             chrom=chrom,
                             start=pos,
                             end=end,
@@ -237,11 +272,24 @@ def process_variants(config) -> List[VariantGroup]:
                 pbar.update(1)
             pbar.close()
             log_tqdm_summary(pbar, logger)
+        except click.Abort:
+            raise
         except Exception as e:
+            if validate_reference:
+                # A symbolic allele can fail before all contigs have been seen.
+                # Preserve preflight error priority without reopening the VCF.
+                for _ in records:
+                    pass
+                check_chromosomes(chromosomes, config.ref_fasta)
             raise InputError(f"Error reading VCF file: {str(e)}")
         finally:
+            if reference is not None:
+                reference.close()
             vcf.close()
 
+    if validate_reference:
+        check_chromosomes(chromosomes, config.ref_fasta)
+    del sites
     all_variants.sort(key=lambda v: (parse_chrom(v.chrom), v.start))
 
     # Filter abnormal variants
@@ -287,7 +335,7 @@ def process_variants(config) -> List[VariantGroup]:
             snp_current_group.add_variant(snp)
             snp_groups.append(snp_current_group)
 
-        logger.warning(f"Detecting {snp_count} SNP(s)") 
+        logger.info(f"Detecting {snp_count} SNP(s)")
 
     # Process var_not_aligned_group
     if var_not_aligned_group:
@@ -315,8 +363,6 @@ def process_variants(config) -> List[VariantGroup]:
                 # Still in the same group
                 current_group.add_variant(variant)
 
-        # dummy update (replace tqdm update)
-        pass
 
     # Add the last group if it exists
     if current_group is not None:
@@ -339,7 +385,6 @@ def process_variants(config) -> List[VariantGroup]:
         single_group.append(var_not_aligned_groups[i])
     single_lav_count += len(var_not_aligned_groups)
     
-    ### multi_group1:{'chrom': '2', 'variants': [Variant(chrom='2', start=906670, end=906670, ref='A', alt=['ATATATATATATA'], samples={'SL001_SL001':
     for i in range(len(variant_groups)):
         if len(variant_groups[i].variants) == 1:
             single_group.append(variant_groups[i])
@@ -361,98 +406,63 @@ def process_variants(config) -> List[VariantGroup]:
     percentage_lav_overlapped = (
         100.0 * overlapping_count / non_snp_count if non_snp_count else 0.0
     )
-    single_group.sort(key=lambda v: (parse_chrom(v.chrom), v.start))
+    single_group.sort(key=lambda g: (parse_chrom(g.chrom), g.start, g.variants[0].source_row))
     logger.info(f"Total base pairs to be processed: {var_bp_all:,}, max per variant: {var_bp_max:,}")
     logger.info(f"After grouping: {multi_var_bp_all:,} base pairs, max per variant: {multi_var_bp_max:,}")
     if variant_max:
         logger.info(f"Max variant located at: chromosome {variant_max.chrom}, position {variant_max.start:,}")
-    logger.info(f"{single_lav_count:,} LAV(s) excluded due to lack of overlap")
+    logger.info(f"{single_lav_count:,} LAV(s) retained in nLAV.vcf")
     logger.info(f"Percentage of overlapping LAVs: {percentage_lav_overlapped:.2f}%")
-
-    if variant_max == None:
-        click.echo("Have no overlapped LAV")
-        raise click.Abort()
 
     return multi_group, single_lav_count, multi_var_bp_all, percentage_lav_overlapped, single_group, inv_count, variant_count, snp_groups
 
 
+def _write_group_vcf(config, groups, name):
+    """Replay original VCF lines in group order, including duplicate records."""
+    path = os.path.join(config.output_dir, name + ".vcf")
+    if os.path.exists(path) and os.path.samefile(path, config.vcf_file):
+        raise InputError("Input and output VCF must differ.")
+    with pysam.VariantFile(config.vcf_file) as vcf:
+        if vcf.format != "VCF":
+            raise InputError("Expected a VCF file.")
+        reader = pysam.BGZFile if vcf.compression == "BGZF" else open
+    with reader(str(config.vcf_file), "rb") as src, open(path, "wb") as out:
+        # BGZFile strips line breaks, while plain file iteration keeps them.
+        for line in src:
+            out.write(line if line.endswith(b"\n") else line + b"\n")
+            if line.startswith(b"#CHROM\t"):
+                break
+        else:
+            raise InputError("Missing #CHROM header in input VCF.")
+
+        # Walk consecutive rows without seeking. A contig may be visited out of
+        # input order because the grouping pass sorts chromosomes numerically.
+        if not groups:
+            return path
+        previous = 0
+        unit = "groups" if name == "oLAV" else "variants"
+        for group in tqdm(groups, desc=f"Generating {name}", unit=unit):
+            for variant in group.variants:
+                if variant.source_row != previous + 1:
+                    src.seek(variant._offset)
+                line = src.readline()
+                prefix = f"{variant.chrom}\t{variant.start}\t".encode()
+                if not variant.source_row or not line.startswith(prefix):
+                    raise InputError(f"Cannot replay source row {variant.source_row} for {name}.")
+                out.write(line if line.endswith(b"\n") else line + b"\n")
+                previous = variant.source_row
+    return path
+
+
 def filter_vcf(config, single_group, snp_groups):
-    nvcf_name = "nLAV.vcf"
-    if single_group:
-        output_vcf = os.path.join(config.output_dir, nvcf_name)
-        with pysam.VariantFile(config.vcf_file, "r") as vcf_in:
-            header_text = str(vcf_in.header)
-        
-        with open(output_vcf, "w") as f_out:
-            f_out.write(header_text)
-            
-            with pysam.VariantFile(config.vcf_file, "r") as vcf_in:
-                for i in tqdm(range(len(single_group)), desc="Generating nLAV: ", unit='variants'):
-                    variant = single_group[i].variants[0]
-                    chrom, pos, ref, alt = variant.chrom, variant.start, variant.ref, variant.alt[0]
-                    
-                    for rec in vcf_in.fetch(chrom, pos - 1, pos + 1):
-                        if rec.pos == pos and rec.ref == ref and rec.alts and rec.alts[0] == alt:
-                            vcf_line = str(rec).strip()
-                            f_out.write(vcf_line + '\n')
-                            break
-
-        logger.info(f"Non-overlapping LAVs(nLAVs) saved at {output_vcf}")
+    output_vcf = _write_group_vcf(config, single_group, "nLAV")
+    logger.info(f"Non-overlapping LAVs(nLAVs) saved at {output_vcf}")
     if snp_groups:
-        snpvcf_name = "SNP.vcf"
-        output_vcf = os.path.join(config.output_dir, snpvcf_name)
-        with pysam.VariantFile(config.vcf_file, "r") as vcf_in:
-            header_text = str(vcf_in.header)
-        
-        with open(output_vcf, "w") as f_out:
-            f_out.write(header_text)
-            
-            with pysam.VariantFile(config.vcf_file, "r") as vcf_in:
-                for i in tqdm(range(len(snp_groups)), desc="Generating SNP: ", unit='variants'):
-                    variant = snp_groups[i].variants[0]
-                    chrom, pos = variant.chrom, variant.start
-                    
-                    for rec in vcf_in.fetch(chrom, pos - 1, pos + 1):
-                        if rec.pos == pos:
-                            vcf_line = str(rec).strip()
-                            f_out.write(vcf_line + '\n')
-                            break        
+        output_vcf = _write_group_vcf(config, snp_groups, "SNP")
         logger.info(f"SNP VCF file saved at {output_vcf}")
-
-    return nvcf_name
+    return "nLAV.vcf"
 
 
 def make_oLAV(config, multi_group):
-    ovcf_name = "oLAV.vcf"
-    if multi_group:
-        output_vcf = os.path.join(config.output_dir, ovcf_name)
-        with pysam.VariantFile(config.vcf_file, "r") as vcf_in:
-            header_text = str(vcf_in.header)
-        
-        with open(output_vcf, "w") as f_out:
-            f_out.write(header_text)
-            
-            with pysam.VariantFile(config.vcf_file, "r") as vcf_in:
-                for i in tqdm(range(len(multi_group)), desc="Generating oLAV: ", unit='groups'):
-                    variant_group = multi_group[i].variants
-                    for variant in variant_group:
-                        chrom, pos, ref, alt = variant.chrom, variant.start, variant.ref, variant.alt[0]
-                        
-                        for rec in vcf_in.fetch(chrom, pos - 1, pos + 1):
-                            if rec.pos == pos and rec.ref == ref and rec.alts and rec.alts[0] == alt:
-                                vcf_line = str(rec).strip()
-                                f_out.write(vcf_line + '\n')
-                                break
-                            elif rec.pos == pos and rec.alts[0] == "<DEL>":
-                                vcf_line = str(rec).strip()
-                                f_out.write(vcf_line + '\n')
-                                break
-                            elif rec.pos == pos and rec.alts[0] == "<INS>":
-                                alt_left=rec.info.get("LEFT_SVINSSEQ", "N")[0]
-                                alt_right=rec.info.get("RIGHT_SVINSSEQ", "N")[0]
-                                alt_rec=alt_left+alt_right
-                                if alt_rec == alt:
-                                    vcf_line = str(rec).strip()
-                                    f_out.write(vcf_line + '\n')  
-                                    break
-        logger.info(f"Overlapping LAVs(oLAVs) saved at {output_vcf}")    
+    output_vcf = _write_group_vcf(config, multi_group, "oLAV")
+    logger.info(f"Overlapping LAVs(oLAVs) saved at {output_vcf}")

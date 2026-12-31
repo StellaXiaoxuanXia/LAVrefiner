@@ -1,224 +1,199 @@
 # LAVrefiner
 
-**LAVrefiner** is a Python-based tool for processing structural variants (SVs) and indels (Length-altering variants, LAVs) and generating refined LAVs (rLAVs) in VCF v4.2 format.
-It integrates sequence alignment, window scanning, and merging workflows to resolve overlapping LAVs, with a focus on `DEL` (deletions) and `INS` (insertions). It also supports Tandem Repeat (TR) aware alignments, Quality Control (QC), and TR motif dosage calculations.
+> **Reproducing the published results**\
+> To reproduce the LAVrefiner analyses in [Xia et al., *Genome Research* (2026)](https://doi.org/10.1101/gr.282617.126), please use [`manuscript-v0.3.0`](https://github.com/StellaXiaoxuanXia/LAVrefiner/tree/manuscript-v0.3.0), a frozen reconstruction of the original v0.3.0 workflow.
 
-Complex LAVs (i.e., where ref and alt differ at the first base, or both ref and alt are longer than 1 bp) are not processed in the current version to improve efficiency.
+**Current version** [v0.4.0](https://github.com/StellaXiaoxuanXia/LAVrefiner/releases/tag/v0.4.0) · [Changelog](CHANGELOG.md) · [Warnings and troubleshooting](docs/warnings.md)
 
-> ref: reference allele, alt: alternative allele
+## Introduction
 
+**LAVrefiner** is a Python-based tool for processing length-altering variants (LAVs), including indels and structural variants (SVs). It uses sequence alignment, window scanning and merging to resolve overlapping deletions (`DEL`) and insertions (`INS`) into refined LAVs (rLAVs) in VCF v4.2 format.
+
+LAVrefiner refines overlapping LAVs (oLAVs) in groups and retains non-overlapping LAVs (nLAVs) unchanged. For downstream analyses, use the rLAVs together with the nLAVs.
+
+<p align="center">
+<img src="https://github.com/user-attachments/assets/c89a0282-7681-4ef9-8a3f-3c99503ba67b" width="700" alt="Four overlapping LAVs give five rLAVs. Two non-overlapping LAVs are retained. The D matrix links the original and refined variants.">
+</p>
+
+In this example, the incidence matrix D maps the original genotypes X to the refined genotypes T. For missing or conflicting genotypes, see [Genotypes and matrices](#genotypes-and-matrices).
+
+LAVrefiner also supports alignment within tandem repeats (TRs), quality control (QC) and TR motif dosage calculation.
+
+<details>
+<summary>Module overview</summary>
+
+The first three modules form the refinement workflow. The `dosage` command runs independently.
+
+<p align="center">
+<img src="https://github.com/user-attachments/assets/f9e07aa6-d81c-46e1-bfc7-2fb8e5c81765" width="800" alt="VCF processing, alignment and rLAV genotyping, with a separate module for TR copy number calculation.">
+</p>
+
+</details>
 
 ---
 
 ## Quick Start
 
-### Installation (Conda)
+### Requirements
+
+* **Python ≥ 3.12** with `pandas`, `numpy`, `biopython`, `pysam`, `click`, `tqdm` and `RapidFuzz`. pip installs the Python dependencies.
+* **MAFFT 7.526** is included in the wheels below. Source installations require an external MAFFT (≥ 7.526).
+
+### Installation from a bundled wheel
+
+For published builds, choose the wheel for your system from [GitHub Releases](https://github.com/StellaXiaoxuanXia/LAVrefiner/releases/tag/v0.4.0). Run the corresponding command from the directory containing the wheel.
 
 ```bash
-# Create and activate environment
-conda create -n LAVrefiner python=3.12
-conda activate LAVrefiner
+# Linux x86-64 with glibc 2.17 or later
+python -m pip install ./lavrefiner-0.4.0-py3-none-manylinux_2_17_x86_64.whl
 
-# Clone and install LAVrefiner
-git clone https://github.com/StellaXiaoxuanXia/LAVrefiner
-cd LAVrefiner
-pip install .
-
-# Install MAFFT
-conda install conda-forge::mafft
-
+# macOS 12 or later, Apple Silicon or Intel
+python -m pip install ./lavrefiner-0.4.0-py3-none-macosx_12_0_universal2.whl
 ```
 
-You can download MAFFT directly from the [official MAFFT website](https://mafft.cbrc.jp/alignment/software/) and install it manually. In this case, please make sure that the `mafft` executable is accessible through your environment `PATH`.
+Run `lavrefiner --version` after installation. On a cluster you can invoke
+`/path/to/env/bin/lavrefiner` directly. The bundled MAFFT is private to
+LAVrefiner. To select a different launcher, pass `--mafft /path/to/mafft`
+to `align` or `run-all`. Keep the [MAFFT notices](docs/MAFFT-NOTICES.txt)
+with the wheels when redistributing them.
+
+### Installation from source
+
+For development, run `python -m pip install .` at the source root. Source
+installations use an external [MAFFT](https://mafft.cbrc.jp/alignment/software/)
+on `PATH` or the executable supplied with `--mafft`. See
+[building and checking the bundled wheels](docs/mafft.md).
+
+### Run the example
+
+The [`test/`](test/) directory contains an example VCF, a reference FASTA and their indexes. Run the following command from the repository root.
+
+```bash
+lavrefiner run-all --vcf test/test.vcf.gz --ref test/test.fasta --out test_out --threads 10
+```
+
+Look for the refined variants in `test_out/rLAV.vcf` and the non-overlapping variants in `test_out/nLAV.vcf`. Add `--write-matrix YES` to save X and T in addition to D.
+
+Use a fresh output directory for each input and version. When running the steps separately, keep the same VCF, FASTA and output directory throughout the run.
 
 ---
 
-### Test data and extended example
-
-Two example resources are available:
-
-- **Basic LAVrefiner testing:** The [`test/`](test/) directory in this repository contains a small example VCF, a reference FASTA, and their indexes for testing variant processing and refinement. See [Example Workflow](#example-workflow) below for command usage. When running from the repository root, use `test/test.vcf.gz` and `test/test.fasta` as the input paths. TR-aware alignment additionally requires a TR annotation file, as described under [Input](#input).
-
-- **Extended workflow with heritability estimation:** The separate [LAVrefiner_demo](https://github.com/StellaXiaoxuanXia/LAVrefiner_demo) repository provides a downloadable package for testing LAVrefiner together with downstream copy-number calculation, GRM construction, and heritability estimation. Follow its README for the example data, environment setup, and execution instructions.
-
----
 ## Input
 
-**Required input files:**
+* **VCF** — Supply a sorted, bgzip-compressed Variant Call Format file (`.vcf.gz`) with a `.tbi` or `.csi` index. Normalize and left-align the variants, and split multiallelic records into biallelic records before refinement (e.g., with `bcftools norm`). Sequence construction uses the first ALT allele.
+* **Reference FASTA** — Use the same reference assembly and chromosome identifiers as in the VCF. For `run-all`, use numeric chromosome names such as `1`, `2` and `3`. Encode X and Y consistently, e.g., as `23` and `24`. The reference check rejects `chr1`, `X` and `chrX`.
+* **Genotypes (GT)** — Use diploid calls for genotype projection. Both phased (`1|0`) and unphased (`0/1`) calls are supported. Keep the phase set (`PS`) field when available. We recommend QC of the input genotypes because missing calls can propagate to the rLAVs.
+* **TR database** — For TR-aware alignment or motif dosage, use the [TRCompDB](https://zenodo.org/records/13263615) VCF matching your reference assembly. We recommend the `oriMotifs` file for its broader selection of motifs. Supply the local path with `--tr-vcf`.
 
-* **VCF** file with index (`.vcf.gz` and `.vcf.gz.tbi` or `.vcf.gz.csi`)
-* **FASTA** reference genome (`.fa` or `.fasta`) including the chromosomes covered by the LAVs.
-* **(Optional) TR VCF Database**: A Tandem Repeat reference database for TR-aware processing and motif extraction (`--tr-vcf`). This can be downloaded from [TRCompDB (https://zenodo.org/records/13263615)](https://zenodo.org/records/13263615). Please note that the input must be the VCF format file from TRCompDB, and you need to select the file corresponding to your reference sequence. It is highly recommended to use the `oriMotifs` file to ensure a broader selection of Motifs.
+Use explicit sequence alleles for insertions. A symbolic `<INS>` is rejected even when flanking sequence tags are present. They do not uniquely specify the full insertion. With a reference FASTA, refinement checks the bounds and REF of every record, ignoring letter case. Original source records retain their spelling.
 
----
+Complex LAVs are retained in `nLAV.vcf` without refinement. These include records where the reference allele (REF) and alternative allele (ALT) start with different bases or both exceed 1 bp.
 
-## Main Output
+### VCF Example
 
-| File/Directory | Description |
-| --- | --- |
-| `alignment_results/` | Alignment results for each overlapping group |
-| `matrix_results/` | Output matrices for each overlapping group |
-| `rLAV.vcf` | Refined LAVs (final VCF) |
-| `nLAV.vcf` | Non-overlapping LAVs |
-| `oLAV.vcf` | Overlapping LAVs |
-| `*.log` | Execution logs |
-
----
-
-### Notes
-
-* **Chromosome identifiers in VCF and FASTA must be numeric.**
-* Examples: `1`, `2`, `3` (autosomes), `23` (X), `24` (Y)
-* Identifiers such as `chr1`, `chrX` are not supported.
-
-
-* **LAVs must be normalized and left-aligned in standard VCF format.**
-* Only **biallelic LAVs** are supported; multiallelic records are not accepted.
-* If your VCF is not normalized, please preprocess it using external tools (e.g., `bcftools norm`) before running LAVrefiner.
-
-
-* **Since the quality of input LAVs (especially the genotyping rate) directly affects the genotyping rate of the final rLAVs, it is strongly recommended to perform quality control (QC) before running LAVrefiner.**
-
----
-
-## VCF Example
-
-> The VCF file must be compressed (`.vcf.gz`) and indexed (`.tbi` or `.csi`).
+These two synthetic records illustrate a deletion and an insertion at the same position. Both use `C` at position 100 as the anchor.
 
 ```vcf
 ##fileformat=VCFv4.2
-##source=YourTool
-#CHROM  POS  ID    REF    ALT     QUAL    FILTER  INFO    FORMAT Sample1  Sample2  Sample3  Sample4
-1       1    lav1  ACTA   A       50      PASS    .       GT      1/1      1/0      0/0      ./.
-1       5    lav2  G      GAAC    99      PASS    .       GT      0/0      1/0      0/0      0/0
-1       6    lav3  GCTAG  <INV>   98      PASS    .       GT      ./.      0/0      1/1      1/1
-
+##contig=<ID=1,length=1000>
+##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">
+##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phase set">
+#CHROM	POS	ID	REF	ALT	QUAL	FILTER	INFO	FORMAT	Sample1	Sample2
+1	100	DEL_A	CAGT	C	.	PASS	.	GT:PS	1|0:9	0/1:.
+1	100	INS_B	C	CTT	.	PASS	.	GT:PS	0|1:9	0/0:.
 ```
+
+For grouping, the deletion spans positions 100–103 and the insertion is anchored at 100, so they belong to one group. Only bases 101–103 are deleted. A TR ending at 100 therefore does not overlap the deleted bases when QC supplies missing TR annotations.
 
 ---
 
-## Commands
+## Commands and Examples
 
 | Command | Function |
 | --- | --- |
-| `process-vcf` | Process VCF to identify overlapping LAVs; outputs `nLAV.vcf`, `oLAV.vcf` and `variants_pre_aligned.fasta`. |
-| `align` | Perform sequence alignment for overlapping LAVs (Hybrid MAFFT + TR-aware mode). |
-| `make-rlav` | Define refined LAVs from aligned sequences and output `rLAV.vcf`. |
-| `run-all` | Execute the complete pipeline. |
-| `QC` | Quality Control and filtering for the final `rLAV.vcf`. |
-| `dosage` | Calculate motif dosage and copy number variations for TR loci suitable for GWAS/eQTL. |
+| `stats` | Summarize the input variants and overlapping groups without alignment. |
+| `run-all` | Run `process-vcf`, `align` and `make-rlav` in one command. |
+| `process-vcf` | Separate overlapping LAVs, non-overlapping LAVs and single-nucleotide polymorphisms (SNPs). |
+| `align` | Prepare the sequences and align each group, optionally using TR annotations. |
+| `make-rlav` | Define rLAVs from the alignments and project the genotypes. |
+| `QC` | Filter variants by TR annotations and sequence properties. |
+| `dosage` | Calculate TR copy number and motif dosage changes. |
 
-## Common Options
+### Common Options
 
 | Option | Description |
 | --- | --- |
-| `--vcf` | **Required.** Input VCF file (`.vcf.gz`; index `.csi` or `.tbi` required). |
-| `--ref` | **Required.** Input reference FASTA file (`.fasta` or `.fa`). |
-| `--out` | **Required.** Output directory. |
-| `--threads` | *Optional.* Number of threads to use (default: `10`). |
-| `--write-matrix` | *Optional.* `YES`/`NO` (default: `NO`). Whether to output **X** and **T** matrices. |
-| `--tr-vcf` | *Optional.* Path to TRCompDB VCF for TR-aware processing and motif extraction. |
+| `--vcf` | Input VCF. |
+| `--ref` | Reference FASTA. Required for `run-all`, `align` and `make-rlav`. Also required by `process-vcf` for symbolic `<DEL>` records. |
+| `--out` | Output directory. |
+| `--threads` | Number of threads (default 10 for refinement and 1 for `dosage`). |
+| `--write-matrix` | Set to `YES` on `run-all` or `make-rlav` to write X and T (default `NO`). |
+| `--tr-vcf` | TRCompDB VCF. Enables TR-aware alignment or QC annotation. Required for `dosage`. |
+| `--mafft` | MAFFT executable path or command name for `align` or `run-all`. |
+
+### Check overlap statistics
+
+Use sequence-resolved alleles for `stats`. This command does not take a reference FASTA to resolve symbolic deletions.
+
+```bash
+lavrefiner stats --vcf test/test.vcf.gz --out stats_out
+```
+
+The overlap percentage is the number of input records in overlapping LAV groups divided by the number of non-SNP records.
 
 ### Example Workflow
 
-#### Step 1: Process VCF
+Use [`run-all`](#run-the-example) or run the following three steps separately. Both examples use standard alignment. For TR-aware alignment, add `--tr-vcf TRCompDB.vcf.gz` to `run-all` or `align`, using the path to your local database.
+
+#### Step 1. Process VCF
 
 ```bash
-lavrefiner process-vcf --vcf test.vcf.gz --ref test.fasta --out test_out --threads 10
-
+lavrefiner process-vcf --vcf test/test.vcf.gz --ref test/test.fasta --out step_out --threads 10
 ```
 
-This separates non-overlapping (`nLAV.vcf`) and overlapping (`oLAV.vcf`) variants and generates pre-aligned fasta sequences.
-
-#### Step 2: Align
+#### Step 2. Align
 
 ```bash
-lavrefiner align --vcf test.vcf.gz --ref test.fasta --out test_out --threads 10 --tr-vcf TRCompDB.vcf.gz
-
+lavrefiner align --vcf test/test.vcf.gz --ref test/test.fasta --out step_out --threads 10
 ```
 
-Performs hybrid alignment and saves TR metadata (if `--tr-vcf` is provided).
-
-#### Step 3: Define rLAV
+#### Step 3. Define rLAVs
 
 ```bash
-lavrefiner make-rlav --vcf test.vcf.gz --ref test.fasta --out test_out --threads 10
-
+lavrefiner make-rlav --vcf test/test.vcf.gz --ref test/test.fasta --out step_out --threads 10 --write-matrix YES
 ```
 
-Generates the final `rLAV.vcf` and associated metadata.
+### Quality Control (optional)
 
-#### Complete Pipeline (Run All)
+The following example filters `rLAV.vcf` from the Quick Start and writes `test_out/filtered_rLAV.QC.vcf`. Replace `TRCompDB.vcf.gz` with the path to your database.
 
 ```bash
-lavrefiner run-all --vcf test.vcf.gz --ref test.fasta --out test_out --threads 10 --tr-vcf TRCompDB.vcf.gz
-
+lavrefiner QC --vcf test_out/rLAV.vcf --out test_out --prefix filtered_rLAV \
+  --tr-vcf TRCompDB.vcf.gz --tr-div 0.1 --min-rl 2
 ```
 
-#### Step 4: Quality Control (QC)
+* `--tr-div 0.1` excludes records with an existing `TR_DIV` of 0.1 or higher. The database lookup supplements missing `TR_TYPE` or `RL` annotations and does not calculate `TR_DIV`.
+* When supplementing TR annotations, QC checks the base at `POS` for a SNP, both flanks for an insertion, and the deleted bases for an anchored deletion.
+* `--min-rl` and `--max-rl` filter by repeat unit length (`RL`) in base pairs when available.
+* `--exclude` and `--extract` accept `STR`, `VNTR` or `TR`. Use `TR` for both short tandem repeats and variable number tandem repeats.
+* `--exclude-homopoly` removes variants where REF and ALT consist of the same single nucleotide repeated one or more times.
 
-Filter the resulting rLAVs based on tandem repeat divergence or repeat length.
+### Dosage Calculation (optional)
+
+Run `dosage` separately on a sequence-resolved VCF containing all LAVs of interest in TR regions. Supply your own `input.LAV.vcf.gz` and TRCompDB VCF. Use one representation per allele. Including both an oLAV and its corresponding rLAVs would double count the same event.
+
+Split multiallelic records before running `dosage`. The command skips SNPs and reports their count once. An insertion or deletion at the same position is still processed. A missing SNP genotype does not make the dosage missing.
+
+`dosage` requires explicit REF and ALT sequences. It rejects symbolic alleles such as `<DEL>` and `<INS>`, spanning deletions (`*`) and breakends. For example, `GCAGCAG` → `G` deletes two `CAG` repeat units after the anchor `G`. A heterozygote therefore loses two copies. Refinement with `run-all --ref` still accepts `<DEL>` with a valid end coordinate.
 
 ```bash
-lavrefiner QC --vcf test_out/rLAV.vcf --out test_out --prefix filtered_rLAV --tr-div 0.1 --min-rl 2
-
+lavrefiner dosage --vcf input.LAV.vcf.gz --tr-vcf TRCompDB.vcf.gz \
+  --out dosage_out --prefix TR_dosage --threads 10
 ```
 
-**QC Tag Definitions:**
+For a sequence-resolved complex replacement whose REF lies entirely inside the selected TR, the copy-number change per ALT is `round((len(ALT) - len(REF)) / RL)`. Here RL is the length of the first listed repeat unit. Python rounds half-integers to the nearest even integer. For example, `TTT → GCAGCA` at RL = 3 adds one copy per ALT. Motif counts are calculated separately and need not sum to this length-based change.
 
-* `--vcf`: The path to the input rLAV VCF file (supports `.vcf.gz`).
-* `--out`: The directory where the filtered output files will be saved.
-* `--prefix`: The prefix name for the newly generated filtered VCF file.
-* `--tr-div`: Tandem Repeat Divergence threshold. Excludes variants with a `TR_DIV >=` this specified value (e.g., `0.1`).
-* `--exclude`: Excludes a specific type of TR variant. Options are `STR`, `VNTR`, or `TR` (selecting `TR` excludes both STRs and VNTRs).
-* `--extract`: Extracts and keeps ONLY a specific type of TR variant. Options are `STR`, `VNTR`, or `TR`.
-* `--min-rl`: The minimum Repeat Length (RL) required to keep a variant.
-* `--max-rl`: The maximum Repeat Length (RL) allowed to keep a variant.
-* `--tr-vcf`: *(Optional)* Path to the TRCompDB VCF. Used for online annotation and filtering of variants that lack `TR_TYPE` or `RL` information in the original file.
-
-#### Step 5: Dosage Calculation
-
-Calculate TR motif dosages and copy numbers directly for downstream applications like GWAS or eQTLs. The inputed VCF should incorporate all indels and SVs (LAVs) within TR regions.
-
-```bash
-lavrefiner dosage --vcf test_out/LAV.vcf.gz --tr-vcf TRCompDB.vcf.gz --out test_out --prefix TR_dosage --threads 10
-
-```
-
----
-
-## Requirements
-
-* **Python ≥ 3.8**
-* **MAFFT ≥ v7.526**
-* Python libraries:
-* `pandas`
-* `numpy`
-* `biopython`
-* `pysam`
-* `click`
-* `tqdm`
-* `Levenshtein`
-
-
-
----
-
-## Conceptual Overview
-
-### Main
-The pipeline resolves overlapping LAVs into more precise rLAVs through alignment and window-based clustering.
-
-<p align="center">
-<img src="https://github.com/user-attachments/assets/c89a0282-7681-4ef9-8a3f-3c99503ba67b" width="700">
-</p>
-
-### Module overview
-
-<p align="center">
-<img src="https://github.com/user-attachments/assets/f9e07aa6-d81c-46e1-bfc7-2fb8e5c81765" width="800">
-</p>
-
+The two output tables, `*.copy_number_exact.tsv` and `*.motif_dosage_exact.tsv`, report signed changes relative to the reference. Missing values are written as `NA`. Rows with only zeros or missing values are omitted.
 
 ---
 
@@ -228,72 +203,105 @@ The pipeline resolves overlapping LAVs into more precise rLAVs through alignment
 
 | File/Directory | Description |
 | --- | --- |
-| `rLAV.vcf` | Final refined LAVs |
-| `rLAV_meta.csv` | rLAV metadata |
-| `nLAV.vcf` | Non-overlapping LAVs |
-| `oLAV.vcf` | Overlapping LAVs |
-| `*.log` | Runtime logs |
+| `rLAV.vcf` | Refined LAVs from overlapping groups. |
+| `nLAV.vcf` | Non-overlapping LAVs and records passed through without refinement, including inversions and complex alleles. |
+| `oLAV.vcf` | Original records in overlapping groups, including repeated records. |
+| `SNP.vcf` | SNP records in input order, written when present. |
+| `rLAV_meta.csv` | rLAV metadata including 1-based inclusive alignment ranges. See the [poly-INS example](#reading-multiple-insertions-at-one-breakpoint-poly-ins). |
+| `alignment_results/` | Aligned sequences for each group and TR annotations where applicable. |
+| `matrix_results/` | D for each group, plus X and T when requested. |
+| `*.log` | Command logs, including `run-all.log` for the complete pipeline. |
+| `pipeline_error.log` | [Detailed warnings](docs/warnings.md) and errors, created when needed. |
+| `alignment_error_logs/` | MAFFT error logs, if any. |
 
-Example log:
+SNP counts appear in the console and main log. A run with no overlapping groups writes a header-only `rLAV.vcf` and no group matrices, even with `--write-matrix YES`.
 
-```
-Command:  lavrefiner run-all
-  --ref   test.fasta 
-  --vcf   test.vcf.gz 
-  --out   test_out 
-Start time:                 2025-07-07 13:24:57
-End time:                   2025-07-07 13:24:59
-Total runtime:              0:00:01
+<details>
+<summary>Example summary from a synthetic run</summary>
 
-Total variants:               100
-INV count:                    1
-nLAV count:                   72
-Excluded SNP count:           0
-Overlapping LAVs:             28
-Overlapping LAVs percentage:  28.00%
-Total variant groups:         9
-Final rLAV count:             45
+```text
+Total variants:               7
+INV count:                    0
+nLAV count:                   1
+Excluded SNP count:           3
+Overlapping LAVs:             3
+Overlapping LAVs percentage:  75.00%
+Total variant groups:         1
+Final rLAV count:             2
 Mode:                         Standard
-
 ```
+
+Three of the four non-SNP records belong to an overlapping group, giving an overlap of 75%.
+
+</details>
 
 ### `alignment_results/`
 
 | File | Description |
 | --- | --- |
-| `Group_input_origin.fasta` | Original group sequences |
-| `Group_input_sliced.fasta` | Sliced insertion sequences |
-| `Group_aligned_sliced.fasta` | Aligned slices |
-| `Group_aligned.fasta` | Aligned sequences |
-| `Group_aligned.tr` | TR layout annotation files |
+| `Group_*_aligned.fasta` | Aligned sequences for the group. |
+| `Group_*_aligned.tr` | TR layout, when available. |
+| `Group_*_input_sliced_<i>.fasta` | Input sequences for insertion slice `i`, when required. |
+| `Group_*_aligned_sliced_<i>.fasta` | Corresponding aligned slice. |
 
-### `matrix_results/`
+### Genotypes and matrices
 
-| File | Description |
-| --- | --- |
-| `Group_D_matrix.csv` | D matrix (rLAV–LAV relationships) |
-| `Group_X_matrix.csv` | X matrix (LAV–sample relationships) |
-| `Group_T_matrix.csv` | T matrix (rLAV–sample relationships) |
+Each group has its own files in `matrix_results/`. The columns of X and T follow the sample order in the input VCF.
 
-### `alignment_error_logs/`
+| File | Rows | Columns | Values |
+| --- | --- | --- | --- |
+| `Group_*_D_matrix.csv` | oLAVs | rLAVs | 1 if the oLAV contributes to the rLAV, otherwise 0 |
+| `Group_*_X_matrix.csv` | oLAVs | Samples | Original ALT dosage |
+| `Group_*_T_matrix.csv` | rLAVs | Samples | Final ALT dosage in `rLAV.vcf` |
 
-Contains MAFFT alignment error logs, if any.
+For each sample and rLAV, only sources with D = 1 contribute. LAVrefiner preserves phase when the contributing calls have a common orientation. Calls with different phase sets are combined by dosage. If an rLAV row includes an explicit PS for any sample, calls with only implicit phase on that row are written as unphased.
+
+* A missing or unsupported contributing genotype, or an ALT dosage above 1 on the same haplotype within a comparable phase block, gives `./.` and T = −999 for that cell.
+* Otherwise, a diploid total above 2 is capped at `1/1` and T = 2.
+
+D and X alone do not contain the phase information needed to reconstruct T. See [Warnings and troubleshooting](docs/warnings.md) for examples with and without PS and for tracing `source_rows` in `pipeline_error.log`.
+
+### Reading multiple insertions at one breakpoint (poly-INS)
+
+For the original allele, read the source record in `oLAV.vcf`. In TR mode, fuzzy motif matching may change bases and length. The alignment ranges trace the normalized sequence. To trace how the rLAVs represent it, use the D matrix and `ALN_RANGE` in `rLAV_meta.csv` from the same run. Each rLAV ID identifies a matrix column. One column can combine several separated stretches of the alignment when they have the same source support.
+
+In this synthetic example, two records insert bases after the same anchor `C` at position 100 on chromosome 20. The first alignment column contains the anchor. A dash marks a gap.
+
+```text
+            123456789012
+REF         C-----------
+INS_A       C---AGTTAAGT
+INS_B       CAGTTGCCAAGT
+```
+
+The D row for `INS_A` is `[0, 1, 1]`, so use rLAV2 and rLAV3. Remove the leading anchor from each ALT, then split the remaining bases by the lengths of its inclusive alignment ranges.
+
+| D column | VCF ALT | ALN_RANGE | Bases in each range |
+| --- | --- | --- | --- |
+| rLAV2 | `CATT` | `5-5`, `7-8` | `A`, `TT` |
+| rLAV3 | `CGAAGT` | `6-6`, `9-12` | `G`, `AAGT` |
+
+Reading the pieces in alignment order gives `A` + `G` + `TT` + `AAGT` = **`AGTTAAGT`**, matching the original insertion. Simply joining the two columns in ID order gives `ATTGAAGT`, which puts the `G` in the wrong place.
 
 ---
 
-## Support
+## Extended example
 
-If you encounter issues, please open an issue on GitHub or contact the authors at:
-
-* [fenglostmet@tju.edu.cn](https://www.google.com/search?q=mailto%3Afenglostmet%40tju.edu.cn)
-* [xia_xiaoxuan@outlook.com](https://www.google.com/search?q=mailto%3Axia_xiaoxuan%40outlook.com)
+[LAVrefiner_demo](https://github.com/StellaXiaoxuanXia/LAVrefiner_demo) covers copy number calculation, genetic relationship matrix (GRM) construction and heritability estimation. Use demo v2 with LAVrefiner v0.4.0 or [demo v1](https://github.com/StellaXiaoxuanXia/LAVrefiner_demo/releases/tag/v1) with v0.3.1. Compare your results with the `EXPECTED_OUTPUT.md` included in the same [demo package](https://github.com/StellaXiaoxuanXia/LAVrefiner_demo/releases/tag/v2).
 
 ---
 
 ## Citation
 
-If you use this software, please cite:
+If you use LAVrefiner, please cite the following paper.
 
 Xia X., Wu J., Gao Z. *et al.* (2026).
-Refining indel- and structural variant-trait associations with LAVrefiner.
-*Genome Research*. https://doi.org/10.1101/gr.282617.126
+[Refining indel–trait and structural variant–trait associations with LAVrefiner](https://doi.org/10.1101/gr.282617.126).
+*Genome Research* **36**, 2539–2553.
+
+## Support
+
+If you encounter issues, please [open an issue on GitHub](https://github.com/StellaXiaoxuanXia/LAVrefiner/issues) or contact the authors.
+
+* [fenglostmet@tju.edu.cn](mailto:fenglostmet@tju.edu.cn)
+* [xia_xiaoxuan@outlook.com](mailto:xia_xiaoxuan@outlook.com)

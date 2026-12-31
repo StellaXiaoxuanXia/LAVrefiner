@@ -16,6 +16,7 @@ class Config:
     tr_vcf: str = None 
     grouped_variants_file: str = None
     alignments_dir: Optional[str] = None
+    mafft: Optional[str] = None
     
     def __post_init__(self):
         """Validate inputs and create output directory"""

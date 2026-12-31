@@ -1,15 +1,14 @@
 import re
+from copy import copy
 import os
-import time
 import click
-import shutil
-import subprocess
 import pysam
 from tqdm import tqdm
 from Bio import SeqIO
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
 from ..exceptions import AlignmentError
+from .mafft import parse_fasta, resolve_mafft, run_mafft
 from ..utils.logging_utils import get_logger, log_tqdm_summary
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from ..TR_align.motif_utils import VcfIndexManager, MotifOptimizer
@@ -22,7 +21,7 @@ _GLOBAL_TR_INDEX = None
 _GLOBAL_TR_KEY = None
 
 
-def initialize_tr_worker(tr_vcf=None):
+def initialize_tr_worker(tr_vcf=None, database_id=None):
     """Initialize per-process TR state, including under spawn/forkserver.
 
     The parent creates the disk cache before starting workers. Forked workers may
@@ -34,10 +33,11 @@ def initialize_tr_worker(tr_vcf=None):
         _GLOBAL_TR_KEY = None
         return
     path = os.path.abspath(tr_vcf)
-    stat = os.stat(path)
-    key = (path, stat.st_mtime_ns, stat.st_size)
+    if database_id is None:
+        database_id = VcfIndexManager.database_id(path)
+    key = (path, database_id)
     if _GLOBAL_TR_INDEX is None or _GLOBAL_TR_KEY != key:
-        _GLOBAL_TR_INDEX = VcfIndexManager(path)
+        _GLOBAL_TR_INDEX = VcfIndexManager(path, database_id=database_id)
         _GLOBAL_TR_KEY = key
 
 class AlignmentResult:
@@ -65,14 +65,6 @@ def read_fasta(fasta_file: str) -> Dict[str, List[str]]:
                 sequences[current_group] = [str(record.seq)]
             elif record.id.startswith("Variant") and current_group:
                 sequences[current_group].append(str(record.seq))
-    return sequences
-
-
-def parse_fasta(fasta_file: str) -> Dict[str, str]:
-    """Parse a FASTA file and return a dictionary of id → sequence."""
-    sequences = {}
-    for record in SeqIO.parse(fasta_file, "fasta"):
-        sequences[record.id] = str(record.seq)
     return sequences
 
 
@@ -176,63 +168,6 @@ def run_tr_core(sequences: List[str], motifs: List[str]) -> Tuple[Dict[str, str]
                 
     return aligned_strings, aligned_tr_strings, avg_score
 
-# ==========================================
-# MAFFT Runner
-# ==========================================
-def run_mafft(threads: int, input_fasta: Path, output_fasta: Path, log_dir: Path = None, config=None) -> None:
-    tmp_dir = Path(config.output_dir) / "mafft_tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
-
-    env = os.environ.copy()
-    env["TMPDIR"] = str(tmp_dir)
-
-    command = ["mafft", "--thread", "1", str(input_fasta)]
-    max_retries = 5
-    last_error_msg = ""
-
-    for attempt in range(max_retries):
-        try:
-            result = subprocess.run(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=True,
-                env=env
-            )
-
-            with open(output_fasta, "w") as output_file:
-                for line in result.stdout.splitlines():
-                    if line.startswith(">"):
-                        output_file.write(line + "\n")
-                    else:
-                        output_file.write(line.upper() + "\n")
-            return
-
-        except subprocess.CalledProcessError as e:
-            last_error_msg = e.stderr
-            logger.warning(f"MAFFT attempt {attempt + 1} failed for {input_fasta.name}. Retrying in 1s...")
-            time.sleep(1)
-        except FileNotFoundError as e:
-            last_error_msg = f"Executable not found: {e}"
-            logger.warning(f"MAFFT attempt {attempt + 1} failed for {input_fasta.name} (Not found). Retrying in 1s...")
-            time.sleep(1)
-        except Exception as e:
-            last_error_msg = str(e)
-            logger.warning(f"MAFFT attempt {attempt + 1} failed for {input_fasta.name}. Retrying in 1s...")
-            time.sleep(1)
-
-    if log_dir:
-        log_dir.mkdir(parents=True, exist_ok=True)
-        error_log = log_dir / f"{input_fasta.stem}_mafft_error.log"
-        with open(error_log, "w") as log_file:
-            log_file.write(f"MAFFT alignment failed after {max_retries} attempts for {input_fasta}:\n")
-            log_file.write(last_error_msg)
-            
-    raise AlignmentError(
-        f"MAFFT alignment failed for {input_fasta} after {max_retries} retries. Error log saved at: {error_log if log_dir else 'Not logged'}"
-    )
-
 
 def align_group(threads: str, group_name: str, sequences: List[str], align_dir: Path, log_dir: Path, has_insertion: bool, poly_ins_list, config, tr_vcf: str = None) -> AlignmentResult:
     """
@@ -251,7 +186,7 @@ def align_group(threads: str, group_name: str, sequences: List[str], align_dir: 
         pos = 0
         chrom = "unknown"
 
-    initialize_tr_worker(tr_vcf)
+    initialize_tr_worker(tr_vcf, getattr(config, "_tr_database_id", None))
     tr_match = None
     
     tr_type = None
@@ -400,13 +335,26 @@ def run_alignments(config, fasta_file: str, has_insertion_dict: Dict[str, bool],
     total = len(ordered_items)
     results = [None] * total
 
+    # Resolve once on the worker host. A TR-only run can proceed without MAFFT.
+    if poly_ins_list or config.mafft is not None:
+        try:
+            config._mafft_launcher, origin = resolve_mafft(config.mafft)
+            logger.info("MAFFT launcher (%s): %s", origin, config._mafft_launcher)
+        except AlignmentError:
+            if config.mafft is not None or not tr_vcf:
+                raise
+            config._mafft_launcher = None  # Recheck only if a slice needs MAFFT.
+
     # Build a missing disk cache once, before workers can race to create it.
-    initialize_tr_worker(tr_vcf)
+    # Pin the annotation snapshot once for the whole pool, not once per group.
+    config = copy(config)
+    config._tr_database_id = VcfIndexManager.database_id(tr_vcf) if tr_vcf else None
+    initialize_tr_worker(tr_vcf, config._tr_database_id)
     failures = []
     with ProcessPoolExecutor(
         max_workers=max(1, min(config.threads, total)),
         initializer=initialize_tr_worker,
-        initargs=(tr_vcf,),
+        initargs=(tr_vcf, config._tr_database_id),
     ) as executor, tqdm(
         total=total, desc="Processed Groups", unit='groups'
     ) as pbar:
@@ -449,9 +397,5 @@ def run_alignments(config, fasta_file: str, has_insertion_dict: Dict[str, bool],
     
     fasta_path = Path(config.output_dir) / "variants_pre_aligned.fasta"
     fasta_path.unlink(missing_ok=True)
-
-    tmp_dir = Path(config.output_dir) / "mafft_tmp"
-    if tmp_dir.exists() and tmp_dir.is_dir():
-        shutil.rmtree(tmp_dir)
 
     return results

@@ -1,36 +1,42 @@
 import os
 import sys
 import pickle
+import tempfile
 import gzip
+import hashlib
 from collections import defaultdict
 
 try:
-    import Levenshtein
+    from rapidfuzz.distance import Levenshtein
 except ImportError:
-    pass
+    Levenshtein = None
 
 def _nested_dict_factory():
     return defaultdict(list)
 
 class VcfIndexManager:
-    def __init__(self, vcf_path):
-        self.vcf_path = vcf_path
-        self.index_path = vcf_path + ".memory_index.v2.pkl"
-        
-        self.tr_data = defaultdict(_nested_dict_factory) 
+    @staticmethod
+    def source_key(path):
+        stat = os.stat(path)
+        return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+    @staticmethod
+    def database_id(path):
+        # The annotation database can be replaced with identical stat metadata,
+        # particularly on shared filesystems with coarse timestamps.
+        with open(path, 'rb') as stream:
+            return hashlib.file_digest(stream, 'sha256').digest()
+
+    def __init__(self, vcf_path, *, database_id=None):
+        self.vcf_path = os.fspath(vcf_path)
+        self.index_path = self.vcf_path + ".memory_index.v3.pkl"
         self.BIN_SIZE = 10000
-
-        if self._check_index_valid():
-            self.load_index()
-        else:
+        self.source = self.source_key(self.vcf_path)
+        self.identity = database_id if database_id is not None else self.database_id(self.vcf_path)
+        if not self.load_index():
             self.build_index()
-
-    def _check_index_valid(self):
-        if not os.path.exists(self.index_path):
-            return False
-        if os.path.getmtime(self.vcf_path) > os.path.getmtime(self.index_path):
-            return False
-        return True
+        if self.source != self.source_key(self.vcf_path):
+            raise RuntimeError("TR database changed while reading it. Retry with a stable file.")
 
     def _smart_open(self, path):
         if path.endswith(".gz"):
@@ -86,24 +92,62 @@ class VcfIndexManager:
                         
             print(f"\n[TR-Align] Index built. {count} records loaded into memory.")
             
-            with open(self.index_path, 'wb') as f:
-                pickle.dump(self.tr_data, f)
-            print(f"[TR-Align] Index saved to {self.index_path}")
-                
         except Exception as e:
             import traceback
             traceback.print_exc()
             print(f"\n[Error] Failed to build index: {e}")
             sys.exit(1)
 
+        # Concurrent workers may build the same index. Publish only complete
+        # snapshots, and keep using memory if the database directory is read-only.
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=os.path.dirname(self.index_path) or ".",
+                                             delete=False) as f:
+                tmp = f.name
+                pickle.dump(self.identity, f)
+                pickle.dump(self.tr_data, f)
+            if self.source == self.source_key(self.vcf_path):
+                os.replace(tmp, self.index_path)
+                tmp = None
+        except OSError as exc:
+            print(f"[Warning] TR index kept in memory only ({exc})")
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+
     def load_index(self):
-        print(f"[TR-Align] Loading cached index: {self.index_path}")
         try:
             with open(self.index_path, 'rb') as f:
-                self.tr_data = pickle.load(f)
-        except Exception as e:
-            print(f"[Warning] Failed to load cache, rebuilding... ({e})")
-            self.build_index()
+                if pickle.load(f) != self.identity:
+                    return False
+                data = pickle.load(f)
+                if not isinstance(data, defaultdict):
+                    return False
+                self.tr_data = data
+        except FileNotFoundError:
+            return False
+        except Exception as exc:
+            print(f"[Warning] Failed to load cache, rebuilding... ({exc})")
+            return False
+        print(f"[TR-Align] Loading cached index: {self.index_path}")
+        return True
+
+    def overlapping_loci(self, chrom, start, end):
+        """Distinct loci intersecting the closed interval, in coordinate order."""
+        chrom_key = chrom[3:] if chrom.startswith("chr") else chrom
+        bins = self.tr_data.get(chrom_key) or self.tr_data.get(chrom, {})
+        loci = {}
+        for b in range(start // self.BIN_SIZE, end // self.BIN_SIZE + 1):
+            for left, right, motifs in bins.get(b, ()):
+                if left <= end and start <= right:
+                    # A locus spanning several bins must contribute only once.
+                    # Equal coordinates keep the last record, as in search_region.
+                    loci[left, right] = motifs
+        return [(left, right, motifs) for (left, right), motifs in sorted(loci.items())]
 
     def search_region(self, chrom, start, end):
         if chrom.startswith("chr"):
@@ -156,8 +200,8 @@ class MotifOptimizer:
 
     @staticmethod
     def decompose_structure(sequence, raw_motifs):
-        if 'Levenshtein' not in sys.modules:
-            raise ImportError("Levenshtein library required for TR mode.")
+        if Levenshtein is None:
+            raise ImportError("RapidFuzz is required for TR mode.")
 
         if not sequence: return [], 0
         

@@ -3,21 +3,6 @@ import logging
 import datetime
 from pathlib import Path
 
-captured_logs = []
-
-class WarningErrorCaptureHandler(logging.Handler):
-    def emit(self, record):
-        if record.levelno >= logging.WARNING: 
-            msg = self.format(record)
-            captured_logs.append(msg)
-
-def log_all_warnings_and_errors():
-    logger = logging.getLogger()
-    if captured_logs:
-        logger.info("")
-        logger.info("Summary of Warnings and Errors:")
-        for msg in captured_logs:
-            logger.info(f"  - {msg}")
 
 def log_tqdm_summary(pbar, logger):
     d = pbar.format_dict
@@ -45,13 +30,18 @@ class LazyErrorFileHandler(logging.Handler):
             self.file_handler.setFormatter(self.formatter)
         self.file_handler.emit(record)
 
+    def close(self):
+        if self.file_handler:
+            self.file_handler.close()
+        super().close()
+
+
 def setup_logging(log_file: Path):
     """
     Setup logging with:
     - console output
     - main log file (INFO level)
     - lazy error log file (WARNING+), only created if needed
-    - internal capture handler for warnings/errors
     """
     log_file = Path(log_file)
     log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -67,12 +57,14 @@ def setup_logging(log_file: Path):
     console_handler = logging.StreamHandler(sys.stdout)
     console_handler.setLevel(logging.INFO)
     console_handler.setFormatter(formatter)
+    console_handler.addFilter(lambda r: not getattr(r, "detail_only", False))
     logger.addHandler(console_handler)
 
     # Main log file handler
     file_handler = logging.FileHandler(log_file)
     file_handler.setLevel(logging.INFO)
     file_handler.setFormatter(formatter)
+    file_handler.addFilter(lambda r: not getattr(r, "detail_only", False))
     logger.addHandler(file_handler)
 
     # Lazy error file handler
@@ -80,11 +72,6 @@ def setup_logging(log_file: Path):
     lazy_error_handler = LazyErrorFileHandler(error_log_file)
     logger.addHandler(lazy_error_handler)
 
-    # Internal warning/error capture handler
-    capture_handler = WarningErrorCaptureHandler()
-    capture_handler.setLevel(logging.WARNING)
-    capture_handler.setFormatter(formatter)
-    logger.addHandler(capture_handler)
 
 def get_logger(name: str) -> logging.Logger:
     """Get a logger instance"""

@@ -1,14 +1,15 @@
 import os
 import re
-import click
+import csv
 import numpy as np
 import pandas as pd
 from Bio import SeqIO
 from tqdm import tqdm
 from pathlib import Path
-from collections import OrderedDict
+from collections import OrderedDict, deque
+from contextlib import nullcontext
 from ..utils.logging_utils import get_logger, log_tqdm_summary
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 
 logger = get_logger(__name__)
 
@@ -117,34 +118,37 @@ def smart_split_by_row_patterns(mat):
     unique_patterns, inverse_indices = np.unique(mat, axis=0, return_inverse=True)
     sub_matrices = []
     for idx in range(unique_patterns.shape[0]):
-        mask = (inverse_indices == idx)
+        mask = inverse_indices.reshape(-1) == idx
         sub_mat = np.zeros_like(mat)
         sub_mat[mask] = mat[mask]
         if np.any(sub_mat != 0):
             sub_matrices.append(sub_mat)
     return sub_matrices
 
+
 def extract_blocks_with_split(matrix, blocks, start_index_shift=True):
     expanded, new_blocks = [], []
-    for (start, end) in blocks:
-        mat = matrix[:, start:end + 1]
+    for start, end in blocks:
+        mat = matrix[:, start : end + 1]
         if np.unique(mat, axis=0).shape[0] <= 2:
             expanded.append(mat)
             new_blocks.append((start, end))
         else:
             sub_mats = smart_split_by_row_patterns(mat)
             for i, submat in enumerate(sub_mats):
-                new_start = start + i * mat.shape[1] if start_index_shift else 0
+                new_start = start + i * mat.shape[1] if start_index_shift else start
                 new_end = new_start + mat.shape[1] - 1
                 expanded.append(submat)
                 new_blocks.append((new_start, new_end))
     return expanded, new_blocks
 
+
 # === Matrix and Metadata Construction ===
 def convert(row):
-    return ''.join([num_to_base(x) for x in row if x != 0])
+    return "".join([num_to_base(x) for x in row if x != 0])
 
-def build_D_and_meta(expanded_mats):
+
+def build_D_and_meta(expanded_mats, coords=None):
     D_cols, metas = [], []
     ref_prefix, pos, pos_buffer = "", 0, 0
     for i, mat in enumerate(expanded_mats):
@@ -154,18 +158,24 @@ def build_D_and_meta(expanded_mats):
             ref_prefix = num_to_base(last_col[0])
             continue
         d_col = (first_col != 0).astype(int) if first_col[0] == 0 else (first_col == 0).astype(int)
-        D_cols.append(d_col[:, None])
         row_idx = np.where(d_col == 1)[0]
-        if len(row_idx) == 0: continue
+        if len(row_idx) == 0:
+            continue
+        D_cols.append(d_col[:, None])
         ref = ref_prefix + convert(mat[0])
         alt = ref_prefix + convert(mat[row_idx[0]])
         pos_buffer = pos
         if last_col[0] != 0:
             ref_prefix = num_to_base(last_col[0])
             pos += mat.shape[1]
-        metas.append({"pos": pos_buffer, "ref": ref, "alt": alt})
-    
-    if not D_cols: return np.array([]), []
+        meta = {"pos": pos_buffer, "ref": ref, "alt": alt}
+        if coords is not None:
+            first, last = coords[i]
+            meta["ALN_RANGE"] = [f"{first + 1}-{last + 1}"]
+        metas.append(meta)
+
+    if not D_cols:
+        return np.empty((expanded_mats[0].shape[0] - 1, 0), dtype=int), []
     D = np.hstack(D_cols)[1:, :]
     return D, metas
 
@@ -188,48 +198,127 @@ def merge_rlav_by_pos_and_mask(D: np.ndarray, metas: list):
     metas_new = []
 
     for p in sorted(pos_to_cols.keys()):
-        cols = pos_to_cols[p] 
+        cols = pos_to_cols[p]
         # Group by Mask within the same pos
-        mask_groups = OrderedDict() 
+        mask_groups = OrderedDict()
         for j in cols:
             mask = tuple(int(x) for x in D[:, j].tolist())
             mask_groups.setdefault(mask, []).append(j)
 
         for mask, js in mask_groups.items():
-            js_sorted = sorted(js)            
-            j0 = js_sorted[0]                 
+            js_sorted = sorted(js)
+            j0 = js_sorted[0]
             merged_ref = metas[j0]["ref"]
             merged_alt = metas[j0]["alt"]
             # Concatenate ALTs
             for j in js_sorted[1:]:
                 aj = metas[j]["alt"]
-                merged_alt += (aj[1:] if len(aj) > 0 else "")
+                merged_alt += aj[1:] if len(aj) > 0 else ""
             keep_cols.append(j0)
-            metas_new.append({"pos": p, "ref": merged_ref, "alt": merged_alt})
+            meta = {"pos": p, "ref": merged_ref, "alt": merged_alt}
+            if "ALN_RANGE" in metas[j0]:
+                meta["ALN_RANGE"] = [r for j in js_sorted for r in metas[j]["ALN_RANGE"]]
+            metas_new.append(meta)
 
     D_new = D[:, keep_cols] if len(keep_cols) > 0 else D
     return D_new, metas_new
 
 
+def _del(m):
+    return len(m["ref"]) > 1 and m["alt"] == m["ref"][:1]
+
+
+def _ins(m):
+    return len(m["alt"]) > 1 and m["ref"] == m["alt"][:1]
+
+
+def _can_join(D, metas, ref, left, right):
+    """Both flanks must describe the same deletion across insertion-only gaps."""
+    a, b = metas[left], metas[right]
+    if (right <= left + 1 or a["pos"] + len(a["ref"]) - 1 != b["pos"]
+            or a["ref"][-1] != b["ref"][0]
+            or not np.array_equal(D[:, left], D[:, right])):
+        return False
+    # Alignment ranges are 1-based inclusive. There must be no reference
+    # base, intervening deletion or shared input row inside the gap.
+    end = int(a["ALN_RANGE"][-1].split("-")[1])
+    start = int(b["ALN_RANGE"][0].split("-")[0]) - 1
+    if start <= end or ref[end:start].strip("-"):
+        return False
+    for j in range(left + 1, right):
+        ins = metas[j]
+        if (not _ins(ins) or ins["pos"] != b["pos"] or (D[:, j] & D[:, left]).any()):
+            return False
+        for span in ins["ALN_RANGE"]:
+            lo, hi = map(int, span.split("-"))
+            if not end < lo <= hi <= start:
+                return False
+    return True
+
+
+def join_split_deletions(D, metas, ref):
+    """Preserve the first column's position and mask. Never add dosage twice.
+
+    The optional third result gives the old zero-based columns of each new
+    component. None denotes the identity mapping for the entire group.
+    """
+    if len(metas) < 3 or "-" not in ref:
+        return D, metas, None
+    previous = None
+    chains = {}
+    for j, meta in enumerate(metas):
+        if not _del(meta):
+            continue
+        if previous is not None and _can_join(D, metas, ref, previous, j):
+            chains.setdefault(first, [first]).append(j)
+        else:
+            first = j
+        previous = j
+    if not chains:
+        return D, metas, None
+    removed = {j for js in chains.values() for j in js[1:]}
+    keep, output, origins = [], [], []
+    for j, m in enumerate(metas):
+        if j in removed:
+            continue
+        keep.append(j)
+        js = chains.get(j, [j])
+        origins.append(js)
+        if len(js) > 1:
+            m = dict(m, ref=m["ref"] + "".join(metas[k]["ref"][1:] for k in js[1:]),
+                     ALN_RANGE=[s for k in js for s in metas[k]["ALN_RANGE"]])
+        output.append(m)
+    return D[:, keep], output, origins
+
+
 def process_fasta_in_memory(file_info, has_insertion_dict, tr_group_set):
-    records = file_info["records"]
+    return _components(file_info, has_insertion_dict, tr_group_set)[:3]
+
+
+def _components(file_info, has_insertion_dict, tr_group_set):
+    records = file_info.get("records")
+    if records is None:
+        with open(file_info["path"]) as f:
+            records = list(SeqIO.parse(f, "fasta"))
+    if len(records) < 2 or any(r.id != f"seq{i}" for i, r in enumerate(records)):
+        raise ValueError("Missing or disordered alignment rows")
     pos_prefix = file_info["meta"]["pos"]
     fasta_path = file_info["path"]
-    group_name = re.sub(r'_aligned\.fasta$', '', os.path.basename(fasta_path))
+    group_name = re.sub(r"_aligned\.fasta$", "", os.path.basename(fasta_path))
 
     is_tr = group_name in tr_group_set
     has_insertion = has_insertion_dict.get(group_name, False)
-    
+
     should_merge = has_insertion or is_tr
 
     seqs = [str(rec.seq) for rec in records]
     matrix = np.vstack([encode_sequence(seq) for seq in seqs])
 
     blocks = find_blocks_with_rank(matrix) if should_merge else find_blocks_mask_based(matrix)
-    
-    expanded_mats, _ = extract_blocks_with_split(matrix, blocks)
 
-    D, metas = build_D_and_meta(expanded_mats)
+    expanded_mats, coords = extract_blocks_with_split(matrix, blocks, start_index_shift=False)
+
+    D, metas = build_D_and_meta(expanded_mats, coords)
 
     for m in metas:
         m["pos"] += pos_prefix
@@ -237,12 +326,18 @@ def process_fasta_in_memory(file_info, has_insertion_dict, tr_group_set):
     if should_merge:
         D, metas = merge_rlav_by_pos_and_mask(D, metas)
 
-    return os.path.basename(fasta_path), metas, D
+    D, metas, origins = join_split_deletions(D, metas, seqs[0])
+    if not metas:
+        raise ValueError(f"No rLAV components in {group_name}")
+    if any(a["pos"] > b["pos"] for a, b in zip(metas, metas[1:])):
+        raise ValueError(f"Out-of-order rLAV positions in {group_name}")
+    return os.path.basename(fasta_path), metas, D, origins
+
 
 # === Output & Main Pipeline ===
 
 def save_meta_csv(meta_list, out_path):
-    meta_tuples = [(item["group_name"], eval(item["meta_array"])) for item in meta_list]
+    meta_tuples = [(item["group_name"], item["meta_array"]) for item in meta_list]
     
     def sort_key(x):
         gname = x[0]
@@ -254,67 +349,66 @@ def save_meta_csv(meta_list, out_path):
 
     meta_tuples.sort(key=sort_key)
     sorted_meta = [{"group_name": g, "meta_array": str(m)} for g, m in meta_tuples]
-    df = pd.DataFrame(sorted_meta)
+    df = pd.DataFrame(sorted_meta, columns=["group_name", "meta_array"])
     df.to_csv(out_path, index=False)
 
-def rLAV_generator(out: str, has_insertion_dict: dict, threads: int = 16, tr_metadata: dict = None):
+def rLAV_generator(out: str, has_insertion_dict: dict, threads: int = 16,
+                   tr_metadata: dict = None, *, debug_id_map: bool = False):
+    """Generate groups in numeric order. Enable debug_id_map to trace DEL joins internally."""
     matrix_dir = Path(out) / "matrix_results"
     matrix_dir.mkdir(parents=True, exist_ok=True)
+    folder = Path(out) / "alignment_results"
+    tr_metadata = tr_metadata or {}
+    tr_groups = set(tr_metadata)
+    pending = deque()
+    meta_path = Path(out) / "rLAV_meta.csv"
+    map_path = Path(out) / "rLAV_id_map.tsv"
+    with meta_path.open("w", newline="") as f, \
+            (map_path.open("w", newline="") if debug_id_map else nullcontext()) as mapping, \
+            ThreadPoolExecutor(max_workers=threads) as executor, \
+            tqdm(total=len(has_insertion_dict), desc="rLAV generating", unit="groups") as pbar:
+        writer = csv.writer(f, lineterminator="\n")
+        writer.writerow(["group_name", "meta_array"])
+        links = None
+        if mapping is not None:
+            links = csv.writer(mapping, delimiter="\t", lineterminator="\n")
+            links.writerow(["pre_merge_id", "rLAV_id", "status", "final_pos"])
 
-    alignments_dir = Path(out) / "alignment_results"
-    all_files = list_aligned_fasta_files(alignments_dir)
-    in_memory_data = preload_fasta_files(all_files)
-
-    tr_group_set = set(tr_metadata.keys()) if tr_metadata else set()
-
-    results = []
-    
-    with ThreadPoolExecutor(max_workers=threads) as executor:
-        futures = {executor.submit(process_fasta_in_memory, item, has_insertion_dict, tr_group_set): item for item in in_memory_data}
-        pbar = tqdm(as_completed(futures), total=len(futures), desc="rLAV generating", unit="groups")
-        for future in pbar:
+        def emit():
+            name, task = pending.popleft()
             try:
-                fname, metas, D = future.result()
-                meta_info = futures[future]["meta"]
-                results.append({
-                    "source": fname,
-                    "chrom": meta_info["chrom"],
-                    "group": meta_info["group_num"],
-                    "original_pos": meta_info["pos"],
-                    "meta": metas,
-                    "D": D
-                })
-            except Exception as e:
-                logger.error(f"Failed to process file: {futures[future]['path']} — {repr(e)}")
+                _, metas, D, origins = task.result()
+            except Exception as exc:
+                raise RuntimeError(f"Failed to generate rLAVs for {name}: {exc}") from exc
+            if D.ndim != 2 or D.shape[1] != len(metas):
+                raise RuntimeError(f"Invalid D/metadata dimensions in {name}")
+            ids = [f"{name}_rLAV{i + 1}" for i in range(len(metas))]
+            if links is not None and origins is not None:
+                # Emit all columns of changed groups, in pre-merge order.
+                # A shifted suffix can otherwise alias an unrelated old ID.
+                rows = {}
+                for j, js in enumerate(origins):
+                    for k in js:
+                        status = "merged" if len(js) > 1 else ("unchanged" if j == k else "shifted")
+                        rows[k] = (f"{name}_rLAV{k + 1}", ids[j], status, metas[j]["pos"])
+                links.writerows(rows[i] for i in range(len(rows)))
+            save_D_matrix(
+                D,
+                [f"seq{i + 1}" for i in range(D.shape[0])],
+                ids,
+                matrix_dir / f"{name}_D_matrix.csv",
+            )
+            for rid, meta in zip(ids, metas):
+                meta.update(tr_metadata.get(name, {}))
+                writer.writerow([rid, repr(meta)])
+            pbar.update(1)
 
+        for name in sorted(has_insertion_dict, key=lambda n: tuple(map(int, n.split("_")[1:]))):
+            path = folder / f"{name}_aligned.fasta"
+            info = dict(path=str(path), meta=parse_filename_metadata(path.name))
+            pending.append((name, executor.submit(_components, info, has_insertion_dict, tr_groups)))
+            if len(pending) >= max(1, threads * 2):
+                emit()
+        while pending:
+            emit()
     log_tqdm_summary(pbar, logger)
-
-    meta_records = []
-    for item in results:
-        fname = item["source"]
-        metas = item["meta"]
-        D = item["D"]
-        group_name = fname.replace("_aligned.fasta", "")
-
-        tr_info = None
-        if tr_metadata and group_name in tr_metadata:
-            tr_info = tr_metadata[group_name] 
-        
-        lav_ids_full = [f"{group_name}_rLAV{i+1}" for i in range(D.shape[1])]
-        seq_ids = [f"seq{i+1}" for i in range(D.shape[0])]
-        
-        save_D_matrix(D, seq_ids, lav_ids_full, matrix_dir / f"{group_name}_D_matrix.csv")
-        
-        for i, meta in enumerate(metas, start=1):
-            if tr_info:
-                meta.update(tr_info)
-            
-            meta_records.append({
-                "group_name": f"{group_name}_rLAV{i}",
-                "meta_array": str(meta)
-            })
-
-    try:
-        save_meta_csv(meta_records, Path(out) / "rLAV_meta.csv")
-    except Exception as e:
-        logger.error(f"Failed to save rLAV_meta.csv: {repr(e)}")
